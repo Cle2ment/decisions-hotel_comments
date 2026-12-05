@@ -1,0 +1,3 @@
+[submodule "vendor/ChineseNlpCorpus"]
+	path = vendor/ChineseNlpCorpus
+	url = git@github.com:SophonPlus/ChineseNlpCorpus.git
