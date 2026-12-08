@@ -1,0 +1,4 @@
+[environment]
+python = "./code/.venv"
+python-version = "3.13"
+root = ["./code/src"]
