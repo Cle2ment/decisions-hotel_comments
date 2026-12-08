@@ -66,6 +66,10 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--micro-batch", type=int, default=1)
     parser.add_argument("--grad-accum", type=int, default=32)
+    parser.add_argument("--head-lr", type=float, default=1e-4)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--seed", type=int, default=13)
+    parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
 
@@ -94,7 +98,13 @@ def main() -> int:
     agent = load_agent(snap, device=args.device)
 
     config = TrainConfig(
-        epochs=args.epochs, micro_batch=args.micro_batch, grad_accum=args.grad_accum
+        epochs=args.epochs,
+        micro_batch=args.micro_batch,
+        grad_accum=args.grad_accum,
+        head_lr=args.head_lr,
+        weight_decay=args.weight_decay,
+        seed=args.seed,
+        log_every=args.log_every,
     )
     summary = train_head(
         agent, load_split_csv(train_csv), load_split_csv(val_csv), config, args.out

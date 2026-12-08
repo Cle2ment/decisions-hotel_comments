@@ -1,0 +1,18 @@
+{
+  "description": "Pass2 决策头超参候选矩阵：固定 max_len512/micro_batch1/grad_accum32/FP32/seed13，只动 head_lr、weight_decay（epochs 统一 4）",
+  "base": {
+    "epochs": 4,
+    "micro_batch": 1,
+    "grad_accum": 32,
+    "seed": 13,
+    "max_len": 512,
+    "amp": false,
+    "log_every": 500
+  },
+  "candidates": [
+    { "name": "A_lr5e-5_wd0.01", "head_lr": 5e-05, "weight_decay": 0.01 },
+    { "name": "B_lr2e-4_wd0.01", "head_lr": 2e-4, "weight_decay": 0.01 },
+    { "name": "C_lr5e-4_wd0.01", "head_lr": 5e-4, "weight_decay": 0.01 },
+    { "name": "D_lr2e-4_wd0.0", "head_lr": 2e-4, "weight_decay": 0.0 }
+  ]
+}
