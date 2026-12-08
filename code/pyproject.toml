@@ -1,0 +1,48 @@
+[project]
+name = "hotel-sentiment"
+version = "0.1.0"
+description = "酒店评论情感判断：冻结 Laya-Multilingual 编码器，仅训练二分类决策头"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "laya==0.4.12",
+    # 已验证 2.11.0+cu128（RTX 5070 Ti, sm_120）；经下方 tool.uv.sources 固定
+    # 从 pytorch-cu128 索引解析，uv lock/sync 不会静默换成 PyPI CPU wheel。
+    "torch>=2.11,<2.12",
+    "numpy",
+    "pandas",
+    "scikit-learn",
+    "matplotlib",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+    "ty",
+]
+
+# uv 官方 PyTorch 配置（--torch-backend 仅 uv pip 支持，项目级固定用 sources+index）：
+# https://docs.astral.sh/uv/guides/integration/pytorch/
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hotel_sentiment"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+src = ["src", "tests", "scripts"]

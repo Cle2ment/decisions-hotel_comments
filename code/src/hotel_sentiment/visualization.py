@@ -65,6 +65,7 @@ def plot_training_history(
             label="验证损失",
         )
     ax.set(title="决策头训练过程", xlabel="Epoch", ylabel="Cross-entropy loss")
+    ax.set_xticks(epochs)
     ax.legend(frameon=False)
     return _save(fig, output_path)
 
@@ -90,6 +91,9 @@ def plot_confusion_matrix(
                 ha="center",
                 va="center",
                 fontsize=14,
+                color="white"
+                if matrix[row][column] > max(map(max, matrix)) / 2
+                else "black",
             )
     ax.set(
         title="测试集混淆矩阵",

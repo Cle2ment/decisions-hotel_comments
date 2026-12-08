@@ -1,0 +1,77 @@
+"""评测入口：对已保存的 Pass1 决策头统一评测 validation / test。
+
+用法:
+    uv run python scripts/evaluate_laya.py [--splits validation test] [--device cuda]
+默认完全离线（HF_HUB_OFFLINE=1），输出到 artifacts/runs/pass1/evaluation/。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-dir", default=str(ROOT / "artifacts" / "data"))
+    parser.add_argument("--run-dir", default=str(ROOT / "artifacts" / "runs" / "pass1"))
+    parser.add_argument("--cache-dir", default=str(ROOT / "artifacts" / "hf_cache"))
+    parser.add_argument("--out", default=None, help="默认 <run-dir>/evaluation")
+    parser.add_argument("--splits", nargs="+", default=["validation", "test"])
+    parser.add_argument("--device", default=None)
+    parser.add_argument(
+        "--online", action="store_true", help="允许联网（默认完全离线）"
+    )
+    args = parser.parse_args()
+
+    from hotel_sentiment import predict as predict_mod
+
+    if not args.online:
+        predict_mod.enable_offline()
+
+    from hotel_sentiment.evaluate import evaluate_split
+    from hotel_sentiment.modeling import snapshot_dir
+
+    snap = snapshot_dir(args.cache_dir)
+    if not snap.exists():
+        print(f"本地快照不存在: {snap}；离线模式无法下载", file=sys.stderr)
+        return 2
+    out_dir = Path(args.out) if args.out else Path(args.run_dir) / "evaluation"
+
+    agent, run_config, temperature, load_seconds = predict_mod.load_run(
+        snap, args.run_dir, device=args.device
+    )
+    run_config["run_dir"] = args.run_dir
+    print(
+        f"loaded device={agent.device} load_seconds={load_seconds:.2f} T={temperature:.6f}"
+    )
+
+    for split in args.splits:
+        split_csv = Path(args.data_dir) / f"{split}.csv"
+        metrics = evaluate_split(
+            agent, run_config, temperature, load_seconds, split_csv, out_dir, split
+        )
+        m = metrics
+        print(
+            f"[{split}] n={m['n_samples']} acc={m['accuracy']:.4f} "
+            f"macro_f1={m['macro_f1']:.4f} neg_recall={m['negative_recall']:.4f} "
+            f"pos_recall={m['positive_recall']:.4f} ece={m['ece']:.4f} "
+            f"lat_mean={m['latency']['mean_ms']:.1f}ms"
+        )
+        print(
+            json.dumps(
+                {k: v for k, v in m.items() if k != "metadata"}, ensure_ascii=False
+            )
+        )
+    print("EVALUATE OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
