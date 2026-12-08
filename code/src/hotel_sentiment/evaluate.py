@@ -62,14 +62,18 @@ def evaluate_rows(
     temperature: float,
     max_len: int,
     head_max_len: int,
+    bf16: bool = False,
 ) -> tuple[np.ndarray, list[float]]:
     """逐条（batch=1）前向，返回 (校准后 prob_positive, 逐条耗时 ms)。
 
     每条耗时包含 编码 + 前向 + 温度概率；GPU 每条同步。
+    bf16=True 时用 CUDA autocast(bfloat16) 前向（权重仍按 FP32 加载）。
     """
     model, tok, device = agent.model, agent.tok, agent.device
     q = to_internal("sentiment", SENTIMENT_QUESTION)
     is_cuda = device.type == "cuda"
+    if bf16 and not is_cuda:
+        raise ValueError("BF16 对照仅在 CUDA 设备上有意义")
     probs_pos, latencies = [], []
     for review in reviews:
         t0 = time.perf_counter()
@@ -80,13 +84,18 @@ def evaluate_rows(
         batch = collate_items(
             [[encode_item(tok, item, max_len, head_max_len)]], tok.pad_token_id
         )
-        logits, _ = model(
+        forward_args = (
             batch["input_ids"].to(device),
             batch["attention_mask"].to(device),
             batch["marker_pos"].to(device),
             batch["marker_mask"].to(device),
             batch["qtype"].to(device),
         )
+        if bf16:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                logits, _ = model(*forward_args)
+        else:
+            logits, _ = model(*forward_args)
         prob = apply_temperature(logits[:, :2].float().cpu().numpy(), temperature)[0, 0]
         if is_cuda:
             torch.cuda.synchronize()
@@ -103,6 +112,7 @@ def evaluate_split(
     split_csv: str | Path,
     out_dir: str | Path,
     split_name: str,
+    bf16: bool = False,
 ) -> dict[str, Any]:
     """评测一个划分，写逐条 CSV 与 metrics.json，返回 metrics dict。"""
     df = pd.read_csv(split_csv)
@@ -120,6 +130,7 @@ def evaluate_split(
         temperature,
         max_len=run_config["max_len"],
         head_max_len=run_config["head_max_len"],
+        bf16=bf16,
     )
     rows = [
         build_row(rid, rev, lab, p, ms)
@@ -142,6 +153,7 @@ def evaluate_split(
         "max_len": run_config["max_len"],
         "head_max_len": run_config["head_max_len"],
         "batch_size": 1,
+        "precision": "bf16_autocast" if bf16 else "fp32",
         "latency_scope": "编码+前向+温度概率，GPU 每条同步；模型加载单列",
         "load_seconds": round(load_seconds, 2),
         "device": str(agent.device),

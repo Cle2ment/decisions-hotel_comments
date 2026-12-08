@@ -26,6 +26,9 @@ def main() -> int:
     parser.add_argument("--splits", nargs="+", default=["validation", "test"])
     parser.add_argument("--device", default=None)
     parser.add_argument(
+        "--bf16", action="store_true", help="用 CUDA autocast BF16 前向做对照"
+    )
+    parser.add_argument(
         "--online", action="store_true", help="允许联网（默认完全离线）"
     )
     args = parser.parse_args()
@@ -55,7 +58,14 @@ def main() -> int:
     for split in args.splits:
         split_csv = Path(args.data_dir) / f"{split}.csv"
         metrics = evaluate_split(
-            agent, run_config, temperature, load_seconds, split_csv, out_dir, split
+            agent,
+            run_config,
+            temperature,
+            load_seconds,
+            split_csv,
+            out_dir,
+            split,
+            bf16=args.bf16,
         )
         m = metrics
         print(
