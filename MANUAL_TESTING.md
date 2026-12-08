@@ -1,0 +1,156 @@
+# 手动测试说明
+
+本说明用于验证代码、训练、评测和离线预测，不涉及报告或 PPT。命令默认在 **Windows Git Bash** 中执行。
+
+## 1. 准备一次环境
+
+在仓库根目录执行：
+
+```bash
+git submodule update --init --recursive
+cd code
+uv sync --locked
+```
+
+检查 Python、PyTorch、CUDA 和 Laya：
+
+```bash
+uv run python -c "import platform,torch,laya; print('Python:',platform.python_version()); print('PyTorch:',torch.__version__); print('CUDA:',torch.version.cuda,torch.cuda.is_available()); print('Laya:',laya.__version__)"
+```
+
+应看到：Python 3.13.x、PyTorch 2.11.0+cu128、CUDA 可用、Laya 0.4.12。
+
+## 2. 最快验证：测试与模型冒烟
+
+```bash
+uv run --locked python -m pytest -q
+uv run --locked ruff check .
+uv run --locked ty check src tests
+uv run python scripts/smoke_model.py --device cuda
+```
+
+通过标准：
+
+- pytest 全部通过，Ruff、ty 无错误；
+- 冒烟末尾出现 `SMOKE OK`；
+- 加载路径包含指定 revision：`1720e3e3357cfe1e281542e223f8273b0890ca34`；
+- 正向测试评论输出 `prediction=1`；
+- 显示冻结参数与可训练参数数量。
+
+首次冒烟会从 Hugging Face 下载约 647 MB 模型文件，之后使用本地缓存。
+
+## 3. 验证数据处理与传统基线
+
+在 `code/` 下执行：
+
+```bash
+uv run python scripts/prepare_data.py \
+  --input ../vendor/ChineseNlpCorpus/datasets/ChnSentiCorp_htl_all/ChnSentiCorp_htl_all.csv \
+  --output-dir ../artifacts/data
+
+uv run python scripts/run_baseline.py \
+  --data-dir ../artifacts/data \
+  --output-dir ../artifacts/manual_baseline
+```
+
+检查 `../artifacts/data/audit.json`：
+
+- `total_rows = source_rows = 7766`；
+- train／validation／test 分别为 6213／777／776 条；
+- 三个 `cross_split_text_overlap` 均为 0；
+- 所有 `checks` 均为 `true`。
+
+基线输出位于 `../artifacts/manual_baseline/`。当前参考结果：validation Macro-F1 约 0.8779，test Macro-F1 约 0.8756；小幅环境差异可接受。
+
+## 4. 完整训练、校准与评测
+
+使用独立目录，避免覆盖已有实验：
+
+```bash
+uv run python scripts/train_laya.py \
+  --out ../artifacts/runs/manual \
+  --epochs 3 --micro-batch 1 --device cuda
+```
+
+训练结束后检查 `../artifacts/runs/manual/`：
+
+- `head.pt`：最佳决策头；
+- `config.json`：模型 revision、512 tokens、训练配置和编码器指纹；
+- `history.json`：逐 step 损失和每轮验证指标；
+- `temperature.json`：验证集拟合的温度；
+- `summary.json`：最佳 epoch、验证 Macro-F1 和 ECE。
+
+再运行统一评测：
+
+```bash
+uv run python scripts/evaluate_laya.py \
+  --run-dir ../artifacts/runs/manual \
+  --splits validation test --device cuda
+```
+
+检查 `../artifacts/runs/manual/evaluation/` 中两个划分的：
+
+- `validation_predictions.csv`、`test_predictions.csv`；
+- `validation_metrics.json`、`test_metrics.json`。
+
+每条预测应包含真实标签、正负概率、预测类别、置信度、正确标志和单条耗时。指标应包含 Accuracy、Macro-F1、两类召回率、15 箱 ECE 和耗时。
+
+当前 Pass 1 参考值：Laya validation Macro-F1 约 0.8583、ECE 约 0.0120；test Macro-F1 约 0.8556、ECE 约 0.0248。后续优化会以新的最终产物更新参考值。
+
+## 5. 手动输入并验证完全离线预测
+
+创建三条测试评论：
+
+```bash
+mkdir -p ../artifacts/manual
+cat > ../artifacts/manual/input.csv <<'CSV'
+id,review
+manual-001,"房间干净，服务热情，下次还会入住。"
+manual-002,"房间很脏，隔音也差，不会再来了。"
+manual-003,"位置不错，但是前台服务让人失望。"
+CSV
+```
+
+运行两次预测。脚本默认设置 `HF_HUB_OFFLINE=1`，无需额外联网参数：
+
+```bash
+uv run python scripts/predict.py \
+  --run-dir ../artifacts/runs/manual \
+  --input ../artifacts/manual/input.csv \
+  --output ../artifacts/manual/predictions_a.csv --device cuda
+
+uv run python scripts/predict.py \
+  --run-dir ../artifacts/runs/manual \
+  --input ../artifacts/manual/input.csv \
+  --output ../artifacts/manual/predictions_b.csv --device cuda
+
+sha256sum ../artifacts/manual/predictions_a.csv ../artifacts/manual/predictions_b.csv
+```
+
+两个哈希应完全一致。再检查输出：
+
+```bash
+cat ../artifacts/manual/predictions_a.csv
+uv run python -c "import pandas as pd; p=pd.read_csv('../artifacts/manual/predictions_a.csv'); assert len(p)==3; assert p.id.is_unique; assert set(p.prediction)<={0,1}; assert p.confidence.between(0.5,1).all(); print('PREDICTION CHECK OK')"
+```
+
+输出只包含 `id,prediction,confidence`。通常前两条分别预测正向、负向；第三条用于观察转折评论，不把人工预期当作程序正确性的唯一判据。
+
+## 6. 可选：检查报告用图的生成工程
+
+```bash
+uv run python scripts/generate_figures.py \
+  --run-dir ../artifacts/runs/manual \
+  --baseline-dir ../artifacts/manual_baseline \
+  --output-dir ../artifacts/manual/figures
+```
+
+应生成训练损失、混淆矩阵、可靠性图和指标对比四张 PNG。这里只验证软件能生成真实图表，不要求撰写报告。
+
+## 7. 常见问题
+
+- **CUDA 显示 False**：不要改批大小或换模型；先确认 `uv sync --locked` 成功，且 PyTorch 为 `2.11.0+cu128`。
+- **离线时提示快照不存在**：先联网运行一次 `smoke_model.py`，确认下载完整后再离线预测。
+- **显存不足**：关闭其他占显存的程序，保持 `--micro-batch 1`；不要偏离课程输入配置。
+- **空评论无法预测**：当前模型输入需为非空文本；手动输入请使用非空评论，后续工程收尾会处理该边界。
+- **手动训练结果略有波动**：以验证集选优和完整日志为准，不用测试集反复调参；正式复验使用已保存的决策头和温度。
