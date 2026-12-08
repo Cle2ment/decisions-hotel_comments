@@ -1,6 +1,7 @@
 /references
 /plan
 /.slim/deepwork/
+/.vscode/
 /code/.venv/
 /artifacts/
 __pycache__/
