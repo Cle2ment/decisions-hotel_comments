@@ -18,9 +18,11 @@ except ModuleNotFoundError:
 
 if HAS_SKLEARN:
     from hotel_sentiment.baseline import (
+        build_pipeline,
         load_model,
         predict_proba_positive,
         run_baseline,
+        run_validation,
         save_model,
         train,
     )
@@ -82,6 +84,92 @@ def test_model_save_load_roundtrip(tmp_path=None):
             predict_proba_positive(model, texts),
             predict_proba_positive(loaded, texts),
         )
+
+
+def test_pipeline_params_exposed():
+    if not _require_sklearn():
+        return
+    pipe = build_pipeline(ngram_range=(1, 3), C=2.0, class_weight="balanced")
+    assert pipe.named_steps["tfidf"].ngram_range == (1, 3)
+    assert pipe.named_steps["logreg"].C == 2.0
+    assert pipe.named_steps["logreg"].class_weight == "balanced"
+    # train 透传参数且可拟合
+    train_df = _toy_split("train", repeat=5)
+    model = train(
+        train_df["review"],
+        train_df["label"],
+        seed=42,
+        ngram_range=(2, 4),
+        C=4.0,
+        class_weight="balanced",
+    )
+    assert model.named_steps["logreg"].class_weight == "balanced"
+    probs = predict_proba_positive(model, ["很好", "很差"])
+    assert np.all((probs >= 0) & (probs <= 1))
+
+
+def test_run_validation_only_touches_validation():
+    if not _require_sklearn():
+        return
+    import tempfile
+
+    train_df = _toy_split("train", repeat=5)
+    val_df = _toy_split("validation")
+    model = train(train_df["review"], train_df["label"], seed=42)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        metrics = run_validation(model, val_df, out, measure_latency=True)
+        assert metrics["n_samples"] == len(val_df)
+        files = {p.name for p in out.iterdir()}
+        assert files == {"validation_predictions.csv"}, files
+        pred = pd.read_csv(out / "validation_predictions.csv", encoding="utf-8")
+        assert "latency_ms" in pred.columns
+        assert len(pred) == len(val_df)
+
+
+def test_tune_baseline_candidates_fixed():
+    # 候选清单固定为 6 个，A 必须与 Pass 1 默认配置一致。
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "tune_baseline.py"
+    spec = importlib.util.spec_from_file_location("tune_baseline", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert list(mod.CANDIDATES) == ["A", "B", "C", "D", "E", "F"]
+    from hotel_sentiment.baseline import CHAR_NGRAM_RANGE, LOGREG_C
+
+    a = mod.CANDIDATES["A"]
+    assert tuple(a["ngram_range"]) == tuple(CHAR_NGRAM_RANGE)
+    assert a["C"] == LOGREG_C
+    assert a["class_weight"] is None
+    # 排序规则：macro_f1 降序，并列 ece 升序
+    ranking = mod.rank_candidates(
+        {
+            "X": {
+                "macro_f1": 0.8,
+                "ece": 0.2,
+                "accuracy": 0.8,
+                "negative_recall": 0.7,
+                "positive_recall": 0.9,
+            },
+            "Y": {
+                "macro_f1": 0.8,
+                "ece": 0.1,
+                "accuracy": 0.8,
+                "negative_recall": 0.7,
+                "positive_recall": 0.9,
+            },
+            "Z": {
+                "macro_f1": 0.9,
+                "ece": 0.3,
+                "accuracy": 0.9,
+                "negative_recall": 0.8,
+                "positive_recall": 0.95,
+            },
+        }
+    )
+    assert [e["name"] for e in ranking] == ["Z", "Y", "X"]
 
 
 def test_run_baseline_end_to_end():

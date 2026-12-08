@@ -33,6 +33,7 @@ LOGREG_MAX_ITER = 1000
 def build_pipeline(
     ngram_range: tuple[int, int] = CHAR_NGRAM_RANGE,
     C: float = LOGREG_C,
+    class_weight: str | dict | None = None,
     max_iter: int = LOGREG_MAX_ITER,
     seed: int = DEFAULT_SEED,
 ) -> Pipeline:
@@ -45,7 +46,12 @@ def build_pipeline(
             ),
             (
                 "logreg",
-                LogisticRegression(C=C, max_iter=max_iter, random_state=seed),
+                LogisticRegression(
+                    C=C,
+                    class_weight=class_weight,
+                    max_iter=max_iter,
+                    random_state=seed,
+                ),
             ),
         ]
     )
@@ -121,6 +127,50 @@ def _predictions_frame(
     return out
 
 
+def evaluate_split(
+    model: Pipeline,
+    df: pd.DataFrame,
+    threshold: float = DEFAULT_THRESHOLD,
+    n_bins: int = DEFAULT_N_BINS,
+    measure_latency: bool = True,
+) -> tuple[dict, pd.DataFrame]:
+    """在单个划分上评估：返回 (metrics dict, 逐条预测 DataFrame)。"""
+    if measure_latency:
+        probs, latencies = predict_with_latency(model, df["review"])
+    else:
+        probs = predict_proba_positive(model, df["review"])
+        latencies = None
+    split_metrics = compute_metrics(
+        df["label"], probs, threshold=threshold, n_bins=n_bins, latency_ms=latencies
+    )
+    predictions = _predictions_frame(df, probs, threshold, latencies=latencies)
+    return split_metrics, predictions
+
+
+def run_validation(
+    model: Pipeline,
+    validation_df: pd.DataFrame,
+    output_dir: str | Path,
+    threshold: float = DEFAULT_THRESHOLD,
+    n_bins: int = DEFAULT_N_BINS,
+    measure_latency: bool = True,
+) -> dict:
+    """只评估 validation（模型选择用途，绝不接触 test），写出逐条预测 CSV。"""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    split_metrics, predictions = evaluate_split(
+        model,
+        validation_df,
+        threshold=threshold,
+        n_bins=n_bins,
+        measure_latency=measure_latency,
+    )
+    predictions.to_csv(
+        output_dir / "validation_predictions.csv", index=False, encoding="utf-8"
+    )
+    return split_metrics
+
+
 def run_baseline(
     train_df: pd.DataFrame,
     validation_df: pd.DataFrame,
@@ -130,33 +180,32 @@ def run_baseline(
     threshold: float = DEFAULT_THRESHOLD,
     n_bins: int = DEFAULT_N_BINS,
     measure_latency: bool = True,
+    **pipeline_kwargs,
 ) -> dict:
     """训练基线并写出模型、逐条预测与指标 JSON。
 
-    返回 metrics dict（同时写入 ``output_dir/metrics.json``）。延迟在测试集上
-    逐条测量（``measure_latency=False`` 可关闭，用于快速冒烟）。
+    返回 metrics dict（同时写入 ``output_dir/metrics.json``）。延迟逐条测量
+    （``measure_latency=False`` 可关闭，用于快速冒烟）。``pipeline_kwargs``
+    透传给 ``build_pipeline``（如 ngram_range、C、class_weight）。
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    model = train(train_df["review"], train_df["label"], seed=seed)
+    model = train(train_df["review"], train_df["label"], seed=seed, **pipeline_kwargs)
     model_path = save_model(model, output_dir / "baseline_tfidf_logreg.joblib")
 
     metrics: dict = {"seed": seed, "threshold": threshold, "splits": {}}
     for name, df in (("validation", validation_df), ("test", test_df)):
-        if measure_latency:
-            probs, latencies = predict_with_latency(model, df["review"])
-        else:
-            probs = predict_proba_positive(model, df["review"])
-            latencies = None
-        split_metrics = compute_metrics(
-            df["label"], probs, threshold=threshold, n_bins=n_bins, latency_ms=latencies
+        split_metrics, predictions = evaluate_split(
+            model,
+            df,
+            threshold=threshold,
+            n_bins=n_bins,
+            measure_latency=measure_latency,
         )
         metrics["splits"][name] = split_metrics
         pred_path = output_dir / f"{name}_predictions.csv"
-        _predictions_frame(df, probs, threshold, latencies=latencies).to_csv(
-            pred_path, index=False, encoding="utf-8"
-        )
+        predictions.to_csv(pred_path, index=False, encoding="utf-8")
 
     metrics["artifacts"] = {
         "model": str(model_path),
