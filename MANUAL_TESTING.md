@@ -95,7 +95,28 @@ uv run python scripts/evaluate_laya.py \
 
 每条预测应包含真实标签、正负概率、预测类别、置信度、正确标志和单条耗时。指标应包含 Accuracy、Macro-F1、两类召回率、15 箱 ECE 和耗时。
 
+再验证否定／转折分析入口：
+
+```bash
+uv run python scripts/analyze_errors.py \
+  --predictions ../artifacts/runs/manual/evaluation/validation_predictions.csv \
+  --out ../artifacts/manual/analysis
+```
+
+应生成 `slice_metrics.json`、`slice_predictions.csv` 和 `failure_cases.csv`。这些分片是规则候选，失败原因仍需人工复核，不能把字符串命中当作人工标注结论。
+
 当前 Pass 1 参考值：Laya validation Macro-F1 约 0.8583、ECE 约 0.0120；test Macro-F1 约 0.8556、ECE 约 0.0248。后续优化会以新的最终产物更新参考值。
+
+### 候选矩阵的暂停与恢复
+
+候选矩阵只在每个候选完整结束时保存决策头、温度、配置、损失和 summary。若中途停止，未完成的候选会在下次从头重跑，已完成的候选不会重复训练：
+
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run python \
+  scripts/run_laya_candidates.py --device cuda --resume
+```
+
+`--resume` 跳过五类产物齐全的候选，并清理后重跑不完整目录；每个候选完成后都会更新 `runner_manifest.json`。本机本次停止边界和后续命令保存在 `artifacts/runs/laya_candidates/RESUME.md`，该文件属于本地产物，不进入 Git。
 
 ## 5. 手动输入并验证完全离线预测
 
@@ -149,6 +170,7 @@ uv run python scripts/generate_figures.py \
 
 ## 7. 常见问题
 
+- **VSCode 提示无法解析 `joblib` 等导入**：先执行 `uv sync --locked`，再重新加载窗口。仓库根目录的 `ty.toml` 已用相对路径指定 `code/.venv`，无需创建 `.vscode/settings.json`。
 - **CUDA 显示 False**：不要改批大小或换模型；先确认 `uv sync --locked` 成功，且 PyTorch 为 `2.11.0+cu128`。
 - **离线时提示快照不存在**：先联网运行一次 `smoke_model.py`，确认下载完整后再离线预测。
 - **显存不足**：关闭其他占显存的程序，保持 `--micro-batch 1`；不要偏离课程输入配置。
