@@ -8,4 +8,4 @@
 
 __version__ = "0.1.0"
 
-__all__ = ["data", "metrics", "baseline"]
+__all__ = ["baseline", "data", "metrics"]

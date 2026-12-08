@@ -7,7 +7,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from hotel_sentiment.data import (  # noqa: E402
+from hotel_sentiment.data import (
     _build_audit,
     load_raw,
     prepare_splits,
@@ -63,10 +63,10 @@ def test_no_id_or_text_leakage():
     all_ids = pd.concat([d["id"] for d in result.splits.values()])
     assert all_ids.is_unique
     text_sets = {n: set(d["review"]) for n, d in result.splits.items()}
-    for a in text_sets:
-        for b in text_sets:
+    for a, set_a in text_sets.items():
+        for b, set_b in text_sets.items():
             if a != b:
-                assert not (text_sets[a] & text_sets[b]), f"{a}/{b} 存在重复文本"
+                assert not (set_a & set_b), f"{a}/{b} 存在重复文本"
     checks = result.audit["checks"]
     assert checks["ids_unique_across_splits"]
     assert checks["no_exact_text_overlap_across_splits"]

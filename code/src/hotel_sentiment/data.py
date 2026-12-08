@@ -136,7 +136,7 @@ def _build_audit(
     for name, df in splits.items():
         labels = df["label"].value_counts().to_dict()
         per_split[name] = {
-            "rows": int(len(df)),
+            "rows": len(df),
             "positive": int(labels.get(1, 0)),
             "negative": int(labels.get(0, 0)),
             "empty_reviews": int((df["review"] == "").sum()),

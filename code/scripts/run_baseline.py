@@ -20,7 +20,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from hotel_sentiment.metrics import DEFAULT_N_BINS, DEFAULT_THRESHOLD  # noqa: E402
+from hotel_sentiment.metrics import DEFAULT_N_BINS, DEFAULT_THRESHOLD
 
 DEFAULT_SEED = 42
 
