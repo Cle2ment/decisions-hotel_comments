@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from hotel_sentiment.metrics import (  # noqa: E402
+from hotel_sentiment.metrics import (
     accuracy,
     compute_metrics,
     expected_calibration_error,
