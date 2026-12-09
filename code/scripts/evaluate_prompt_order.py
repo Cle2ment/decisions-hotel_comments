@@ -9,7 +9,7 @@ Macro-F1 / ECE / 两类召回率、逐条概率、预测翻转率、概率偏移
     uv run python scripts/evaluate_prompt_order.py [--device cuda] [--batch-size 2]
 
 默认完全离线、只评测 validation 并输出到 artifacts/runs/deep_optimization/prompt_order/；
-test（含教师 Test_Set）一律拒绝：位置偏置诊断不得触碰测试集。
+test（含任何 test 输入）一律拒绝：位置偏置诊断不得触碰测试集。
 """
 
 from __future__ import annotations

@@ -1,13 +1,13 @@
-"""课题一样例校验/自测脚本：格式 100% 合规检查 + 用答案试算指标。
+"""课题一样例校验/自测脚本：格式 100% 合规检查 + 用参考答案试算指标。
 
-用法（与教师评测脚本同风格，在 code/ 下运行）:
+用法（在 code/ 下运行）:
     # 1. 仅校验输出格式（需要 --input）
-    uv run python scripts/evaluate_topic1_sample.py --topic 1 --check-only \
+    uv run python scripts/evaluate_sample.py --topic 1 --check-only \
         --input ../data/sample_input.csv \
         --submissions my_team=out.csv
 
-    # 2. 用示例答案试算 Accuracy/Macro-F1/两类召回/ECE-15 与分层 Accuracy
-    uv run python scripts/evaluate_topic1_sample.py --topic 1 \
+    # 2. 用参考答案试算 Accuracy/Macro-F1/两类召回/ECE-15 与分层 Accuracy
+    uv run python scripts/evaluate_sample.py --topic 1 \
         --answer ../data/sample_answer.csv \
         --submissions my_team=out.csv --out report.json
 
@@ -42,7 +42,7 @@ def parse_submissions(items: list[str]) -> dict[str, str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--topic", type=int, default=1, choices=[1])
-    parser.add_argument("--input", default=None, help="教师输入 CSV（check-only 必填）")
+    parser.add_argument("--input", default=None, help="测试输入 CSV（check-only 必填）")
     parser.add_argument("--answer", default=None, help="答案 CSV（评分必填）")
     parser.add_argument(
         "--submissions",
@@ -57,7 +57,7 @@ def main() -> int:
     parser.add_argument("--out", default=None, help="可选：把结果 JSON 写到该文件")
     args = parser.parse_args()
 
-    from hotel_sentiment import teacher_io
+    from hotel_sentiment import submission_io
 
     try:
         submissions = parse_submissions(args.submissions)
@@ -73,7 +73,9 @@ def main() -> int:
             print("--check-only 需要 --input", file=sys.stderr)
             return 2
         for name, path in submissions.items():
-            result = teacher_io.validate_submission(args.input, path, topic=args.topic)
+            result = submission_io.validate_submission(
+                args.input, path, topic=args.topic
+            )
             report["results"][name] = {"submission": path, **result}
             all_ok &= result["ok"]
     else:
@@ -86,7 +88,7 @@ def main() -> int:
         for name, path in submissions.items():
             entry: dict = {"submission": path}
             if args.input:
-                check = teacher_io.validate_submission(
+                check = submission_io.validate_submission(
                     args.input, path, topic=args.topic
                 )
                 entry["format_check"] = check
@@ -96,7 +98,7 @@ def main() -> int:
                     all_ok = False
                     continue
             try:
-                entry["metrics"] = teacher_io.score_submission(args.answer, path)
+                entry["metrics"] = submission_io.score_submission(args.answer, path)
                 entry["ok"] = True
             except Exception as exc:  # noqa: BLE001 - 评分失败要落进报告而不是崩栈
                 entry["ok"] = False

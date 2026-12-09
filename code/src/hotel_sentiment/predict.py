@@ -1,4 +1,4 @@
-"""离线预测：CSV(id,review) -> 教师格式 CSV(id,pred_label,confidence,latency_ms) + meta.json。
+"""离线预测：CSV(id,review) -> 提交格式 CSV(id,pred_label,confidence,latency_ms) + meta.json。
 
 pred_label 取数据标签约定：1=正向，0=负向；confidence 为温度校准后
 预测类别的概率。默认强制 HF_HUB_OFFLINE=1，只从本地快照与运行目录加载。
@@ -58,7 +58,7 @@ def read_prediction_input(
 ) -> pd.DataFrame:
     """读取并校验预测/评测输入：review 归一化，空文件与重复 id 报错。
 
-    默认 ``encoding="utf-8-sig"``，同时兼容 UTF-8 与 UTF-8-BOM（教师口径）。
+    默认 ``encoding="utf-8-sig"``，同时兼容 UTF-8 与 UTF-8-BOM。
     ``keep_default_na=False``：字面 "NA"/"NULL"/"None"/"nan"/"N/A" 等仍是
     普通评论文本（非空，送模型）；只有真正的空字段才是 ""，走回退。
     """
@@ -238,12 +238,12 @@ def predict_csv(
     topic: int = 1,
     batch_size: int = 1,
 ) -> dict:
-    """完整离线预测流程：写教师格式 CSV + ``<output>.meta.json``，返回运行摘要。
+    """完整离线预测流程：写提交格式 CSV + ``<output>.meta.json``，返回运行摘要。
 
     输出固定列 ``id,pred_label,confidence,latency_ms``；行序与输入 id 一致。
     id/pred_label/confidence 跨复跑一致；latency_ms 与 meta 耗时为真实测量。
     """
-    from .teacher_io import build_meta, write_meta, write_teacher_output
+    from .submission_io import build_meta, write_meta, write_submission
 
     if topic != 1:
         raise ValueError(f"当前只支持 --topic 1，得到 {topic}")
@@ -277,7 +277,7 @@ def predict_csv(
             "latency_ms": np.round(latencies, 3),
         }
     )
-    out_path = write_teacher_output(out, output_csv)
+    out_path = write_submission(out, output_csv)
     meta = build_meta(
         topic=topic,
         num_samples=len(out),

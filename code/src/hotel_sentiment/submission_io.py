@@ -1,6 +1,6 @@
-"""课题一教师格式 I/O：官方输出 CSV、meta.json 的读写、合规校验与答案评分。
+"""课题一提交格式 I/O：输出 CSV、meta.json 的读写、合规校验与答案评分。
 
-教师硬格式（见 ``data/README.md``）：
+输出硬格式（见 ``data/README.md``）：
 - 输入：UTF-8 / UTF-8-BOM CSV，固定 2 列 ``id,review``；
 - 输出：固定 4 列 ``id,pred_label,confidence,latency_ms``，行序与输入 id 一致；
 - 同目录 ``<output>.meta.json``，键固定为
@@ -21,8 +21,8 @@ import pandas as pd
 from .metrics import accuracy, compute_metrics
 from .predict import read_prediction_input
 
-#: 教师输出固定列（顺序固定）
-TEACHER_OUTPUT_COLUMNS = ["id", "pred_label", "confidence", "latency_ms"]
+#: 提交输出固定列（顺序固定）
+SUBMISSION_COLUMNS = ["id", "pred_label", "confidence", "latency_ms"]
 
 #: meta.json 必需键
 META_REQUIRED_KEYS = [
@@ -35,21 +35,21 @@ META_REQUIRED_KEYS = [
     "avg_inference_ms",
 ]
 
-#: 教师输入/答案读取编码：utf-8-sig 同时兼容无 BOM 的 UTF-8
-TEACHER_ENCODING = "utf-8-sig"
+#: 测试输入/答案读取编码：utf-8-sig 同时兼容无 BOM 的 UTF-8
+CSV_ENCODING = "utf-8-sig"
 
 #: avg_inference_ms 与 inference_sec/num_samples*1000 的一致性容差（毫秒）
 AVG_MS_TOLERANCE = 0.05
 
 
-def read_teacher_input(path: str | Path) -> pd.DataFrame:
-    """读取教师输入 CSV（id,review；UTF-8 或 UTF-8-BOM），复用统一输入边界校验。"""
-    return read_prediction_input(path, encoding=TEACHER_ENCODING)
+def read_test_input(path: str | Path) -> pd.DataFrame:
+    """读取测试输入 CSV（id,review；UTF-8 或 UTF-8-BOM），复用统一输入边界校验。"""
+    return read_prediction_input(path, encoding=CSV_ENCODING)
 
 
-def read_teacher_output(path: str | Path) -> pd.DataFrame:
-    """读取教师输出 CSV（UTF-8 或 UTF-8-BOM），不做合规判断。"""
-    return pd.read_csv(path, encoding=TEACHER_ENCODING, keep_default_na=False)
+def read_submission(path: str | Path) -> pd.DataFrame:
+    """读取提交输出 CSV（UTF-8 或 UTF-8-BOM），不做合规判断。"""
+    return pd.read_csv(path, encoding=CSV_ENCODING, keep_default_na=False)
 
 
 def meta_path_for(output_csv: str | Path) -> Path:
@@ -66,7 +66,7 @@ def build_meta(
     model_load_sec: float,
     inference_sec: float,
 ) -> dict[str, Any]:
-    """按教师固定键构造 meta dict；avg_inference_ms 由 inference_sec 推出，保证一致。"""
+    """按固定键构造 meta dict；avg_inference_ms 由 inference_sec 推出，保证一致。"""
     inference_sec = round(float(inference_sec), 4)
     avg_ms = round(inference_sec / num_samples * 1000, 2) if num_samples > 0 else 0.0
     return {
@@ -80,19 +80,19 @@ def build_meta(
     }
 
 
-def write_teacher_output(df: pd.DataFrame, output_csv: str | Path) -> Path:
-    """按固定列顺序写教师输出 CSV（utf-8-sig，与官方样例一致）。"""
-    missing = set(TEACHER_OUTPUT_COLUMNS) - set(df.columns)
+def write_submission(df: pd.DataFrame, output_csv: str | Path) -> Path:
+    """按固定列顺序写提交输出 CSV（utf-8-sig，与样例输出一致）。"""
+    missing = set(SUBMISSION_COLUMNS) - set(df.columns)
     if missing:
-        raise ValueError(f"输出缺少列 {sorted(missing)}，要求 {TEACHER_OUTPUT_COLUMNS}")
+        raise ValueError(f"输出缺少列 {sorted(missing)}，要求 {SUBMISSION_COLUMNS}")
     out = Path(output_csv)
     out.parent.mkdir(parents=True, exist_ok=True)
-    df[TEACHER_OUTPUT_COLUMNS].to_csv(out, index=False, encoding=TEACHER_ENCODING)
+    df[SUBMISSION_COLUMNS].to_csv(out, index=False, encoding=CSV_ENCODING)
     return out
 
 
 def write_meta(meta: dict[str, Any], output_csv: str | Path) -> Path:
-    """把 meta 写到 ``<output>.meta.json``；只写教师固定键。"""
+    """把 meta 写到 ``<output>.meta.json``；只写固定键。"""
     extra = set(meta) - set(META_REQUIRED_KEYS)
     if extra:
         raise ValueError(f"meta 含固定键之外的字段: {sorted(extra)}")
@@ -143,17 +143,17 @@ def validate_meta(meta: Any, num_rows: int, topic: int = 1) -> list[str]:
 def validate_submission(
     input_csv: str | Path, submission_csv: str | Path, topic: int = 1
 ) -> dict[str, Any]:
-    """校验单个提交是否 100% 符合教师格式；返回 {ok, errors, rows} 报告。"""
+    """校验单个提交是否 100% 符合输出格式；返回 {ok, errors, rows} 报告。"""
     errors: list[str] = []
-    inp = read_teacher_input(input_csv)
+    inp = read_test_input(input_csv)
     try:
-        sub = read_teacher_output(submission_csv)
+        sub = read_submission(submission_csv)
     except Exception as exc:  # noqa: BLE001 - 任何读取失败都是格式不合规
         return {"ok": False, "errors": [f"输出无法读取: {exc}"], "rows": 0}
 
-    if list(sub.columns) != TEACHER_OUTPUT_COLUMNS:
+    if list(sub.columns) != SUBMISSION_COLUMNS:
         errors.append(
-            f"输出列必须为 {TEACHER_OUTPUT_COLUMNS}（顺序固定），实际 {list(sub.columns)}"
+            f"输出列必须为 {SUBMISSION_COLUMNS}（顺序固定），实际 {list(sub.columns)}"
         )
         return {"ok": False, "errors": errors, "rows": len(sub)}
 
@@ -195,7 +195,7 @@ def validate_submission(
 
 
 def prob_positive_from_pred_conf(pred_label, confidence) -> np.ndarray:
-    """由教师输出的 (pred_label, confidence) 还原正类概率。
+    """由提交的 (pred_label, confidence) 还原正类概率。
 
     口径：pred=1 → p=confidence；pred=0 → p=1-confidence。为保证
     ``metrics.predict_labels``（阈值 ``p>=0.5`` 判 1）的预测与 pred_label
@@ -222,18 +222,18 @@ def prob_positive_from_pred_conf(pred_label, confidence) -> np.ndarray:
 def score_submission(
     answer_csv: str | Path, submission_csv: str | Path
 ) -> dict[str, Any]:
-    """按教师答案评分：整体指标 + category/difficulty 分层 Accuracy。
+    """按参考答案评分：整体指标 + category/difficulty 分层 Accuracy。
 
     答案 CSV 需含 ``id,label``，分层需 ``category``/``difficulty`` 列；
     指标（Accuracy / Macro-F1 / 两类召回率 / 15 箱 ECE）一律来自
     ``hotel_sentiment.metrics.compute_metrics``。
     """
-    ans = pd.read_csv(answer_csv, encoding=TEACHER_ENCODING, keep_default_na=False)
+    ans = pd.read_csv(answer_csv, encoding=CSV_ENCODING, keep_default_na=False)
     required = {"id", "label"}
     if not required <= set(ans.columns):
         raise ValueError(f"{answer_csv} 缺少列 {sorted(required - set(ans.columns))}")
-    sub = read_teacher_output(submission_csv)
-    missing_cols = set(TEACHER_OUTPUT_COLUMNS) - set(sub.columns)
+    sub = read_submission(submission_csv)
+    missing_cols = set(SUBMISSION_COLUMNS) - set(sub.columns)
     if missing_cols:
         raise ValueError(f"提交缺少列 {sorted(missing_cols)}")
 

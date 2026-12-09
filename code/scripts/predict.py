@@ -1,6 +1,6 @@
-"""离线预测入口：CSV(id,review) -> 教师格式 CSV(id,pred_label,confidence,latency_ms) + meta.json。
+"""离线预测入口：CSV(id,review) -> 提交格式 CSV(id,pred_label,confidence,latency_ms) + meta.json。
 
-用法（教师统一调用格式）:
+用法:
     uv run python scripts/predict.py --topic 1 --input in.csv --output out.csv \
         --batch_size 1 --device cuda
 默认 HF_HUB_OFFLINE=1，仅使用本地快照与 artifacts/final/laya 产物。

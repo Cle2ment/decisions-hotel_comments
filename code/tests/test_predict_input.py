@@ -97,7 +97,7 @@ def test_fallback_mask_mixed_order_preserved():
 
 
 def test_read_input_accepts_utf8_bom(tmp_path):
-    """教师输入可能带 UTF-8 BOM；id 列不得混入 \\ufeff。"""
+    """测试输入可能带 UTF-8 BOM；id 列不得混入 \\ufeff。"""
     p = tmp_path / "bom.csv"
     p.write_bytes("id,review\nS1,房间不错\n".encode("utf-8-sig"))
     out = read_prediction_input(p)
