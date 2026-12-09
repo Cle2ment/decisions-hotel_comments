@@ -225,6 +225,7 @@ name = "hotel-sentiment"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "joblib" },
     { name = "laya" },
     { name = "matplotlib" },
     { name = "numpy" },
@@ -243,6 +244,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "joblib" },
     { name = "laya", specifier = "==0.4.12" },
     { name = "matplotlib" },
     { name = "numpy" },
