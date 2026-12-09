@@ -39,6 +39,11 @@ from .modeling import (
     save_head,
     verify_encoder_frozen,
 )
+from .prompting import (
+    QUESTION_CURRENT,
+    QUESTION_CURRENT_REVERSED,
+    build_question_items,
+)
 
 _N_OPTIONS = 2  # [positive, negative]
 
@@ -62,6 +67,7 @@ class TrainConfig:
     lr_schedule: str = "cosine"  # "cosine"（原行为）| "constant"
     early_stop_patience: int = 0  # 0 = 不早停（原行为）；>0 时按验证 Macro-F1 早停
     early_stop_min_epochs: int = 10  # 至少完成该轮数后才允许 patience 触发停止
+    shuffle_options: bool = False  # True 时训练期随机 current/reversed 两种选项顺序
 
     def validate(self) -> None:
         if self.max_len != MAX_LEN:
@@ -89,6 +95,22 @@ class TrainConfig:
             raise ValueError(
                 "early_stop_patience 必须 >=0，early_stop_min_epochs 必须 >=1"
             )
+        if not isinstance(self.shuffle_options, bool):
+            raise TypeError("shuffle_options 必须为 bool")
+
+
+def rotation_order(n: int, seed: int, epoch: int) -> tuple[list[int], list[bool]]:
+    """按 (seed, epoch) 确定性派生训练顺序与每样本的选项顺序变体。
+
+    返回 ``(order, reversed_flags)``：``order`` 是进入训练的样本下标序列；
+    ``reversed_flags[i]`` 为 True 表示下标 i 的样本本 epoch 用 reversed 问题。
+    同一 (seed, epoch) 结果完全一致，可复现；不同 epoch 派生不同 RNG。
+    """
+    rng = random.Random(seed * 100003 + epoch)
+    reversed_flags = [rng.random() < 0.5 for _ in range(n)]
+    order = list(range(n))
+    rng.shuffle(order)
+    return order, reversed_flags
 
 
 def build_scheduler(
@@ -232,15 +254,42 @@ def train_head(
 
     train_reviews, train_labels = train_rows
     val_reviews, val_labels = val_rows
-    train_items, train_skipped = build_items(
-        tok, train_reviews, train_labels, config.max_len, head_max_len
-    )
+    # 训练项：默认单变体（current）；shuffle_options=True 时构建 current/reversed
+    # 两个变体（target 按选项 key 映射，复用 prompting.build_question_items）。
+    variant_items: dict[str, list[dict[str, Any]]] | None = None
+    if config.shuffle_options:
+        cur_items, valid_cur, skip_cur = build_question_items(
+            tok,
+            train_reviews,
+            train_labels,
+            QUESTION_CURRENT,
+            config.max_len,
+            head_max_len,
+        )
+        rev_items, valid_rev, _skip_rev = build_question_items(
+            tok,
+            train_reviews,
+            train_labels,
+            QUESTION_CURRENT_REVERSED,
+            config.max_len,
+            head_max_len,
+        )
+        if [v["index"] for v in valid_cur] != [v["index"] for v in valid_rev]:
+            raise RuntimeError("current/reversed 变体编码结果不对齐")
+        variant_items = {"current": cur_items, "current_reversed": rev_items}
+        train_skipped = skip_cur
+        n_train_samples = len(cur_items)
+    else:
+        train_items, train_skipped = build_items(
+            tok, train_reviews, train_labels, config.max_len, head_max_len
+        )
+        n_train_samples = len(train_items)
     val_items, val_skipped = build_items(
         tok, val_reviews, val_labels, config.max_len, head_max_len
     )
-    if not train_items or not val_items:
+    if not n_train_samples or not val_items:
         raise ValueError(
-            f"训练/验证 item 为空: train={len(train_items)}, val={len(val_items)}"
+            f"训练/验证 item 为空: train={n_train_samples}, val={len(val_items)}"
         )
     y_val = np.array([1 if it["target"][0] == 1.0 else 0 for it in val_items])
     y_val_opt = 1 - y_val  # 选项索引空间：option0=positive, option1=negative
@@ -253,7 +302,7 @@ def train_head(
     optimizer = torch.optim.AdamW(
         params, lr=config.head_lr, weight_decay=config.weight_decay
     )
-    steps_per_epoch = math.ceil(len(train_items) / config.micro_batch)
+    steps_per_epoch = math.ceil(n_train_samples / config.micro_batch)
     total_updates = math.ceil(steps_per_epoch / config.grad_accum) * config.epochs
     scheduler = build_scheduler(optimizer, config, total_updates)
 
@@ -264,18 +313,41 @@ def train_head(
     step_losses: list[float] = []
     epoch_losses: list[float] = []
     val_history: list[dict[str, Any]] = []
+    variant_stats: list[dict[str, int]] = []
     best = {"macro_f1": -1.0, "epoch": -1, "state": None}
     stop_reason = "max_epochs"
 
     for epoch in range(config.epochs):
         model.train()
         model.encoder.eval()  # 冻结编码器保持 eval（无 dropout 噪声）
-        order = list(range(len(train_items)))
-        random.Random(config.seed + epoch).shuffle(order)
+        if variant_items is not None:
+            # 每 epoch 由 (seed, epoch) 确定性派生：先给每样本选 current/reversed，
+            # 再用同一 RNG 派生的序列 shuffle 样本顺序；target 已按选项 key 映射。
+            order, reversed_flags = rotation_order(n_train_samples, config.seed, epoch)
+            cur, rev = variant_items["current"], variant_items["current_reversed"]
+            epoch_items = [
+                rev[i] if f else cur[i] for i, f in zip(order, reversed_flags)
+            ]
+            variant_stats.append(
+                {
+                    "epoch": epoch + 1,
+                    "current": int(sum(1 for f in reversed_flags if not f)),
+                    "current_reversed": int(sum(reversed_flags)),
+                }
+            )
+        else:
+            epoch_items = None
+            order = list(range(len(train_items)))
+            random.Random(config.seed + epoch).shuffle(order)
         optimizer.zero_grad(set_to_none=True)
         t0 = time.perf_counter()
         for step, start in enumerate(range(0, len(order), config.micro_batch)):
-            chunk = [train_items[i] for i in order[start : start + config.micro_batch]]
+            if epoch_items is not None:
+                chunk = epoch_items[start : start + config.micro_batch]
+            else:
+                chunk = [
+                    train_items[i] for i in order[start : start + config.micro_batch]
+                ]
             batch = collate_items(
                 [[encode_item(tok, it, config.max_len, head_max_len) for it in chunk]],
                 tok.pad_token_id,
@@ -394,25 +466,28 @@ def train_head(
         "val_history": val_history,
         "train_skipped": train_skipped,
         "val_skipped": val_skipped,
-        "n_train": len(train_items),
+        "n_train": n_train_samples,
         "n_val": len(val_items),
         "stopped_epoch": len(epoch_losses),
         "stop_reason": stop_reason,
         "lr_schedule": config.lr_schedule,
         "early_stop_patience": config.early_stop_patience,
         "early_stop_min_epochs": config.early_stop_min_epochs,
+        "shuffle_options": config.shuffle_options,
+        "variant_stats": variant_stats,
     }
     with open(out / "history.json", "w", encoding="utf-8") as f:
         json.dump(history, f, ensure_ascii=False)
 
     summary = {
         "out_dir": str(out),
-        "n_train": len(train_items),
+        "n_train": n_train_samples,
         "n_val": len(val_items),
         "best_epoch": best["epoch"],
         "best_val_macro_f1": best["macro_f1"],
         "negative_loss_weight": config.negative_loss_weight,
         "lr_schedule": config.lr_schedule,
+        "shuffle_options": config.shuffle_options,
         "stopped_epoch": len(epoch_losses),
         "stop_reason": stop_reason,
         "calibrated_val_macro_f1": calibrated_f1,

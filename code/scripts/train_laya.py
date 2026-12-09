@@ -76,6 +76,11 @@ def main() -> int:
     )
     parser.add_argument("--early-stop-patience", type=int, default=0)
     parser.add_argument("--early-stop-min-epochs", type=int, default=10)
+    parser.add_argument(
+        "--shuffle-options",
+        action="store_true",
+        help="训练期每 epoch 随机 current/reversed 选项顺序（验证仍用 current）",
+    )
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
 
@@ -115,6 +120,7 @@ def main() -> int:
         lr_schedule=args.lr_schedule,
         early_stop_patience=args.early_stop_patience,
         early_stop_min_epochs=args.early_stop_min_epochs,
+        shuffle_options=args.shuffle_options,
     )
     summary = train_head(
         agent, load_split_csv(train_csv), load_split_csv(val_csv), config, args.out
