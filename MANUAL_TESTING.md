@@ -119,7 +119,7 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run python \
 
 `--resume` 跳过五类产物齐全的候选，并清理后重跑不完整目录；每个候选完成后都会更新 `runner_manifest.json`。本机本次停止边界和后续命令保存在 `artifacts/runs/laya_candidates/RESUME.md`，该文件属于本地产物，不进入 Git。
 
-## 5. 手动输入并验证完全离线预测（教师格式）
+## 5. 手动输入并验证完全离线预测（提交格式）
 
 创建三条测试评论：
 
@@ -133,7 +133,7 @@ manual-003,"位置不错，但是前台服务让人失望。"
 CSV
 ```
 
-按教师统一调用格式运行两次预测。脚本默认设置 `HF_HUB_OFFLINE=1`，无需额外联网参数：
+按统一调用格式运行两次预测。脚本默认设置 `HF_HUB_OFFLINE=1`，无需额外联网参数：
 
 ```bash
 uv run python scripts/predict.py --topic 1 \
@@ -147,7 +147,7 @@ uv run python scripts/predict.py --topic 1 \
   --output ../artifacts/manual/predictions_b.csv --batch_size 1 --device cuda
 ```
 
-输出为教师固定 4 列 `id,pred_label,confidence,latency_ms`，同目录写 `predictions_a.csv.meta.json`（键：`topic,num_samples,batch_size,device,model_load_sec,inference_sec,avg_inference_ms`）。`latency_ms` 与 meta 耗时是真实测量（含首条 CUDA 预热），跨复跑不逐字节一致；一致性验收只针对 `id,pred_label,confidence`：
+输出为固定 4 列 `id,pred_label,confidence,latency_ms`，同目录写 `predictions_a.csv.meta.json`（键：`topic,num_samples,batch_size,device,model_load_sec,inference_sec,avg_inference_ms`）。`latency_ms` 与 meta 耗时是真实测量（含首条 CUDA 预热），跨复跑不逐字节一致；一致性验收只针对 `id,pred_label,confidence`：
 
 ```bash
 cat ../artifacts/manual/predictions_a.csv
@@ -167,20 +167,20 @@ PY
 
 通常前两条分别预测正向、负向；第三条用于观察转折评论，不把人工预期当作程序正确性的唯一判据。
 
-用教师样例做端到端格式校验与答案自测（`data/` 为 10 条样例；正式 PK 为同格式 120 条）：
+用样例做端到端格式校验与答案自测（`data/` 为 10 条样例；正式评测输入为同格式 120 条）：
 
 ```bash
-uv run python scripts/evaluate_topic1_sample.py --topic 1 --check-only \
+uv run python scripts/evaluate_sample.py --topic 1 --check-only \
   --input ../data/sample_input.csv \
   --submissions my_team=../artifacts/sample/pred.csv
 
-uv run python scripts/evaluate_topic1_sample.py --topic 1 \
+uv run python scripts/evaluate_sample.py --topic 1 \
   --answer ../data/sample_answer.csv \
   --submissions my_team=../artifacts/sample/pred.csv \
   --out ../artifacts/sample/self_eval.json
 ```
 
-`--check-only` 校验输出列、行数、id 顺序、标签集合、概率范围、latency 与 meta 字段一致性，官方的 `data/sample_output.csv` 也必须通过；带 `--answer` 时输出 Accuracy、Macro-F1、两类召回率、15 箱 ECE 及 category/difficulty 分层 Accuracy（指标复用 `hotel_sentiment.metrics`）。`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
+`--check-only` 校验输出列、行数、id 顺序、标签集合、概率范围、latency 与 meta 字段一致性，`data/sample_output.csv` 也必须通过；带 `--answer` 时输出 Accuracy、Macro-F1、两类召回率、15 箱 ECE 及 category/difficulty 分层 Accuracy（指标复用 `hotel_sentiment.metrics`）。`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
 
 ## 6. 可选：检查报告用图的生成工程
 

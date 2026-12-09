@@ -34,7 +34,7 @@ uv run python scripts/generate_figures.py --run-dir ../artifacts/final/laya --ba
 
 上述 `final/` 命令用于记录冻结证据，重复执行会覆盖同名产物；日常复验请按 `MANUAL_TESTING.md` 使用独立输出目录。
 
-模型首次由 `smoke_model.py` 或 `train_laya.py` 从指定 Hugging Face revision 下载，之后评测与预测默认离线。离线预测按课题一教师格式输出（固定 4 列 `id,pred_label,confidence,latency_ms`，同目录写 `<output>.meta.json`）：
+模型首次由 `smoke_model.py` 或 `train_laya.py` 从指定 Hugging Face revision 下载，之后评测与预测默认离线。离线预测按课题一提交格式输出（固定 4 列 `id,pred_label,confidence,latency_ms`，同目录写 `<output>.meta.json`）：
 
 ```bash
 uv run python scripts/predict.py --topic 1 \
@@ -43,19 +43,19 @@ uv run python scripts/predict.py --topic 1 \
   --batch_size 1 --device cuda
 ```
 
-教师样例的格式校验与答案自测（Accuracy/Macro-F1/两类召回/ECE-15 与 category/difficulty 分层 Accuracy）：
+样例的格式校验与答案自测（Accuracy/Macro-F1/两类召回/ECE-15 与 category/difficulty 分层 Accuracy）：
 
 ```bash
-uv run python scripts/evaluate_topic1_sample.py --topic 1 --check-only \
+uv run python scripts/evaluate_sample.py --topic 1 --check-only \
   --input ../data/sample_input.csv \
   --submissions my_team=../artifacts/sample/pred.csv
 
-uv run python scripts/evaluate_topic1_sample.py --topic 1 \
+uv run python scripts/evaluate_sample.py --topic 1 \
   --answer ../data/sample_answer.csv \
   --submissions my_team=../artifacts/sample/pred.csv
 ```
 
-`data/` 为教师样例（正式 PK 为同格式 120 条）；`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
+`data/` 为 10 条样例（正式评测输入为同格式 120 条）；`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
 
 质量检查：
 
@@ -84,4 +84,4 @@ Laya 的 test Macro-F1 比优化基线低 0.0234，但 ECE 低 0.0468，概率�
 
 最终产物位于 `artifacts/final/laya/`、`artifacts/final/baseline/`、`artifacts/final/analysis_validation/` 和 `artifacts/final/figures/`。当前代码已通过 178 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测复跑一致性检查。
 
-离线预测输出为课题一教师格式（`id,pred_label,confidence,latency_ms` + `<output>.meta.json`）。同一输入与配置复跑时 `id/pred_label/confidence` 逐行一致；`latency_ms` 与 meta 中的耗时字段是真实测量（含首条 CUDA 预热），跨复跑不逐字节复现，也不以固定 SHA-256 作为验收口径。
+离线预测输出为课题一提交格式（`id,pred_label,confidence,latency_ms` + `<output>.meta.json`）。同一输入与配置复跑时 `id/pred_label/confidence` 逐行一致；`latency_ms` 与 meta 中的耗时字段是真实测量（含首条 CUDA 预热），跨复跑不逐字节复现，也不以固定 SHA-256 作为验收口径。
