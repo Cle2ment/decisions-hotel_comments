@@ -1,0 +1,9 @@
+{
+  "topic": 1,
+  "num_samples": 10,
+  "batch_size": 1,
+  "device": "cuda",
+  "model_load_sec": 3.12,
+  "inference_sec": 0.1653,
+  "avg_inference_ms": 16.53
+}
