@@ -15,7 +15,6 @@
 
 - `code/`：可复现的数据处理、训练、校准、评测和预测代码。
 - `artifacts/`：本地数据划分、模型、日志、预测和图表，不纳入 Git。
-- `report/`：报告源文件及图表说明。
 - `plan/`：本地实施计划，不纳入 Git。
 - `vendor/`：数据来源子模块。
 
@@ -29,10 +28,11 @@ uv sync --locked
 uv run python scripts/prepare_data.py --input ../vendor/ChineseNlpCorpus/datasets/ChnSentiCorp_htl_all/ChnSentiCorp_htl_all.csv --output-dir ../artifacts/data
 uv run python scripts/run_baseline.py --data-dir ../artifacts/data --output-dir ../artifacts/final/baseline --ngram-range 1 3 --C 4.0
 uv run python scripts/smoke_model.py --device cuda
-uv run python scripts/train_laya.py --out ../artifacts/runs/repro --epochs 6 --head-lr 0.0005 --micro-batch 1 --device cuda
-uv run python scripts/evaluate_laya.py --run-dir ../artifacts/runs/repro --device cuda
-uv run python scripts/generate_figures.py --run-dir ../artifacts/runs/repro --baseline-dir ../artifacts/final/baseline --output-dir ../artifacts/runs/repro/figures
+uv run python scripts/evaluate_laya.py --run-dir ../artifacts/final/laya --out ../artifacts/final/laya/evaluation --splits validation test --device cuda
+uv run python scripts/generate_figures.py --run-dir ../artifacts/final/laya --baseline-dir ../artifacts/final/baseline --output-dir ../artifacts/final/figures --split test
 ```
+
+上述 `final/` 命令用于记录冻结证据，重复执行会覆盖同名产物；日常复验请按 `MANUAL_TESTING.md` 使用独立输出目录。
 
 模型首次由 `smoke_model.py` 或 `train_laya.py` 从指定 Hugging Face revision 下载，之后评测与预测默认离线。离线预测示例：
 
@@ -54,7 +54,7 @@ uv run --locked ty check src tests
 
 最佳 Laya 为 `E_extended`：`head_lr=0.0005`、6 epochs、best epoch 6、negative loss weight 1.0、FP32、温度 1.235614。所有选择只使用 validation；test 在冻结后运行一次。C 候选的 BF16 对照没有稳定精度收益且更慢，因此未启用。
 
-`artifacts/final/laya/` 是 `artifacts/runs/laya_targeted_candidates/E_extended/` 的逐字节副本；上述训练命令用于独立复现同配置，最终目录的来源以候选 runner 的 manifest 为准。
+`artifacts/final/laya/` 是 `artifacts/runs/laya_targeted_candidates/E_extended/` 的逐字节副本；`MANUAL_TESTING.md` 中的训练命令用于在独立目录复现同配置，最终目录的来源以候选 runner 的 manifest 为准。
 
 | 模型 | 划分 | Accuracy | Macro-F1 | ECE15 | 平均单条耗时 |
 |---|---|---:|---:|---:|---:|
@@ -65,4 +65,6 @@ uv run --locked ty check src tests
 
 Laya 的 test Macro-F1 比优化基线低 0.0234，但 ECE 低 0.0468，概率校准明显更好；不得将其表述为主指标超过基线。这里比较的是已校准 Laya 与未额外校准的 TF-IDF，ECE 优势应结合这一口径理解。两种模型的硬件不同，耗时不作直接高低判断。
 
-最终产物位于 `artifacts/final/laya/`、`artifacts/final/baseline/`、`artifacts/final/analysis_validation/` 和 `artifacts/final/figures/`。当前代码已通过 96 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测逐字节复跑检查。
+最终产物位于 `artifacts/final/laya/`、`artifacts/final/baseline/`、`artifacts/final/analysis_validation/` 和 `artifacts/final/figures/`。当前代码已通过 111 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测逐字节复跑检查。
+
+另使用 `UV_PROJECT_ENVIRONMENT=../artifacts/verify-venv-final uv sync --locked` 创建全新隔离环境，完成相同测试与最终 head 离线预测；新环境输出与原冻结文件的 SHA-256 均为 `73bc9bb81af981774447727fcf36b536825063a614df3a332d3247043aa113ec`。
