@@ -172,12 +172,12 @@ PY
 ```bash
 uv run python scripts/evaluate_topic1_sample.py --topic 1 --check-only \
   --input ../data/sample_input.csv \
-  --submissions my_team=../artifacts/topic1_sample/pred.csv
+  --submissions my_team=../artifacts/sample/pred.csv
 
 uv run python scripts/evaluate_topic1_sample.py --topic 1 \
   --answer ../data/sample_answer.csv \
-  --submissions my_team=../artifacts/topic1_sample/pred.csv \
-  --out ../artifacts/topic1_sample/self_eval.json
+  --submissions my_team=../artifacts/sample/pred.csv \
+  --out ../artifacts/sample/self_eval.json
 ```
 
 `--check-only` 校验输出列、行数、id 顺序、标签集合、概率范围、latency 与 meta 字段一致性，官方的 `data/sample_output.csv` 也必须通过；带 `--answer` 时输出 Accuracy、Macro-F1、两类召回率、15 箱 ECE 及 category/difficulty 分层 Accuracy（指标复用 `hotel_sentiment.metrics`）。`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
