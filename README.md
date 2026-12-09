@@ -34,11 +34,28 @@ uv run python scripts/generate_figures.py --run-dir ../artifacts/final/laya --ba
 
 上述 `final/` 命令用于记录冻结证据，重复执行会覆盖同名产物；日常复验请按 `MANUAL_TESTING.md` 使用独立输出目录。
 
-模型首次由 `smoke_model.py` 或 `train_laya.py` 从指定 Hugging Face revision 下载，之后评测与预测默认离线。离线预测示例：
+模型首次由 `smoke_model.py` 或 `train_laya.py` 从指定 Hugging Face revision 下载，之后评测与预测默认离线。离线预测按课题一教师格式输出（固定 4 列 `id,pred_label,confidence,latency_ms`，同目录写 `<output>.meta.json`）：
 
 ```bash
-uv run python scripts/predict.py --run-dir ../artifacts/final/laya --input ../artifacts/runs/pass1/predict_input_sample.csv --output ../artifacts/final/predictions.csv --device cuda
+uv run python scripts/predict.py --topic 1 \
+  --input ../data/topic1/sample_input.csv \
+  --output ../artifacts/topic1_sample/pred.csv \
+  --batch_size 1 --device cuda
 ```
+
+教师样例的格式校验与答案自测（Accuracy/Macro-F1/两类召回/ECE-15 与 category/difficulty 分层 Accuracy）：
+
+```bash
+uv run python scripts/evaluate_topic1_sample.py --topic 1 --check-only \
+  --input ../data/topic1/sample_input.csv \
+  --submissions my_team=../artifacts/topic1_sample/pred.csv
+
+uv run python scripts/evaluate_topic1_sample.py --topic 1 \
+  --answer ../data/topic1/sample_answer.csv \
+  --submissions my_team=../artifacts/topic1_sample/pred.csv
+```
+
+`data/topic1/` 为教师样例（正式 PK 为同格式 120 条）；`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
 
 质量检查：
 
@@ -65,6 +82,6 @@ uv run --locked ty check src tests
 
 Laya 的 test Macro-F1 比优化基线低 0.0234，但 ECE 低 0.0468，概率校准明显更好；不得将其表述为主指标超过基线。这里比较的是已校准 Laya 与未额外校准的 TF-IDF，ECE 优势应结合这一口径理解。两种模型的硬件不同，耗时不作直接高低判断。
 
-最终产物位于 `artifacts/final/laya/`、`artifacts/final/baseline/`、`artifacts/final/analysis_validation/` 和 `artifacts/final/figures/`。当前代码已通过 111 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测逐字节复跑检查。
+最终产物位于 `artifacts/final/laya/`、`artifacts/final/baseline/`、`artifacts/final/analysis_validation/` 和 `artifacts/final/figures/`。当前代码已通过 178 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测复跑一致性检查。
 
-另使用 `UV_PROJECT_ENVIRONMENT=../artifacts/verify-venv-final uv sync --locked` 创建全新隔离环境，完成相同测试与最终 head 离线预测；新环境输出与原冻结文件的 SHA-256 均为 `73bc9bb81af981774447727fcf36b536825063a614df3a332d3247043aa113ec`。
+离线预测输出为课题一教师格式（`id,pred_label,confidence,latency_ms` + `<output>.meta.json`）。同一输入与配置复跑时 `id/pred_label/confidence` 逐行一致；`latency_ms` 与 meta 中的耗时字段是真实测量（含首条 CUDA 预热），跨复跑不逐字节复现，也不以固定 SHA-256 作为验收口径。
