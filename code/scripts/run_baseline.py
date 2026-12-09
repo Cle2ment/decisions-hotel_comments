@@ -6,7 +6,12 @@
 
 输入:  ``{data-dir}/train.csv, validation.csv, test.csv``（prepare_data.py 产物）
 输出:  ``{output-dir}/baseline_tfidf_logreg.joblib``、``validation_predictions.csv``、
-      ``test_predictions.csv``、``metrics.json``。
+      ``test_predictions.csv``、``metrics.json``、``config.json``。
+
+最终基线（Pass 2 仅用 validation 选定，禁止再调参）:
+    python scripts/run_baseline.py --data-dir ../artifacts/data \
+        --output-dir ../artifacts/final/baseline \
+        --ngram-range 1 3 --C 4.0 --seed 42
 """
 
 from __future__ import annotations
@@ -43,6 +48,23 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="模型、逐条预测与 metrics.json 的输出目录",
     )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="随机种子")
+    parser.add_argument(
+        "--ngram-range",
+        type=int,
+        nargs=2,
+        default=[1, 2],
+        metavar=("MIN", "MAX"),
+        help="字符 n-gram 范围（默认 1 2）",
+    )
+    parser.add_argument(
+        "--C", type=float, default=1.0, help="LogisticRegression 正则强度倒数"
+    )
+    parser.add_argument(
+        "--class-weight",
+        choices=["balanced"],
+        default=None,
+        help="类别权重（缺省不加权）",
+    )
     parser.add_argument(
         "--threshold", type=float, default=DEFAULT_THRESHOLD, help="正类判定阈值"
     )
@@ -84,6 +106,22 @@ def main(argv=None) -> int:
         threshold=args.threshold,
         n_bins=args.n_bins,
         measure_latency=not args.no_latency,
+        ngram_range=tuple(args.ngram_range),
+        C=args.C,
+        class_weight=args.class_weight,
+    )
+    config = {
+        "seed": args.seed,
+        "threshold": args.threshold,
+        "n_bins": args.n_bins,
+        "ngram_range": list(args.ngram_range),
+        "C": args.C,
+        "class_weight": args.class_weight,
+        "data_dir": str(args.data_dir),
+        "measure_latency": not args.no_latency,
+    }
+    (args.output_dir / "config.json").write_text(
+        json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
     print(f"训练 {len(train_df)} 行 -> {args.output_dir}")

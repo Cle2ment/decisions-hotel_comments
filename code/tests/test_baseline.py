@@ -172,6 +172,30 @@ def test_tune_baseline_candidates_fixed():
     assert [e["name"] for e in ranking] == ["Z", "Y", "X"]
 
 
+def test_run_baseline_cli_params():
+    # CLI 默认保持原行为；显式参数正确解析。
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run_baseline.py"
+    spec = importlib.util.spec_from_file_location("run_baseline_cli", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    default = mod.parse_args([])
+    assert default.ngram_range == [1, 2]
+    assert default.C == 1.0
+    assert default.class_weight is None
+
+    d = mod.parse_args(["--ngram-range", "1", "3", "--C", "4.0"])
+    assert d.ngram_range == [1, 3]
+    assert d.C == 4.0
+    assert d.class_weight is None
+
+    f = mod.parse_args(["--class-weight", "balanced"])
+    assert f.class_weight == "balanced"
+
+
 def test_run_baseline_end_to_end():
     if not _require_sklearn():
         return
