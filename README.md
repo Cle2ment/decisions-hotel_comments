@@ -27,17 +27,17 @@
 cd code
 uv sync --locked
 uv run python scripts/prepare_data.py --input ../vendor/ChineseNlpCorpus/datasets/ChnSentiCorp_htl_all/ChnSentiCorp_htl_all.csv --output-dir ../artifacts/data
-uv run python scripts/run_baseline.py --data-dir ../artifacts/data --output-dir ../artifacts/baseline
+uv run python scripts/run_baseline.py --data-dir ../artifacts/data --output-dir ../artifacts/final/baseline --ngram-range 1 3 --C 4.0
 uv run python scripts/smoke_model.py --device cuda
-uv run python scripts/train_laya.py --device cuda
-uv run python scripts/evaluate_laya.py --device cuda
-uv run python scripts/generate_figures.py
+uv run python scripts/train_laya.py --out ../artifacts/runs/repro --epochs 6 --head-lr 0.0005 --micro-batch 1 --device cuda
+uv run python scripts/evaluate_laya.py --run-dir ../artifacts/runs/repro --device cuda
+uv run python scripts/generate_figures.py --run-dir ../artifacts/runs/repro --baseline-dir ../artifacts/final/baseline --output-dir ../artifacts/runs/repro/figures
 ```
 
 模型首次由 `smoke_model.py` 或 `train_laya.py` 从指定 Hugging Face revision 下载，之后评测与预测默认离线。离线预测示例：
 
 ```bash
-uv run python scripts/predict.py --input ../artifacts/runs/pass1/predict_input_sample.csv --output ../artifacts/runs/pass1/predict_output_sample.csv --device cuda
+uv run python scripts/predict.py --run-dir ../artifacts/final/laya --input ../artifacts/runs/pass1/predict_input_sample.csv --output ../artifacts/final/predictions.csv --device cuda
 ```
 
 质量检查：
@@ -50,15 +50,19 @@ uv run --locked ty check src tests
 
 完整的手动复验步骤见 [MANUAL_TESTING.md](MANUAL_TESTING.md)。
 
-## Pass 1 基线结果
+## 最终冻结结果
 
-以下为首次端到端实现，不是最终调优结果。后续实验只用 validation 选择模型，test 用于冻结后的评价。
+最佳 Laya 为 `E_extended`：`head_lr=0.0005`、6 epochs、best epoch 6、negative loss weight 1.0、FP32、温度 1.235614。所有选择只使用 validation；test 在冻结后运行一次。C 候选的 BF16 对照没有稳定精度收益且更慢，因此未启用。
+
+`artifacts/final/laya/` 是 `artifacts/runs/laya_targeted_candidates/E_extended/` 的逐字节副本；上述训练命令用于独立复现同配置，最终目录的来源以候选 runner 的 manifest 为准。
 
 | 模型 | 划分 | Accuracy | Macro-F1 | ECE15 | 平均单条耗时 |
 |---|---|---:|---:|---:|---:|
-| TF-IDF + Logistic | validation | 0.8983 | 0.8779 | 0.1095 | 0.316 ms（CPU） |
-| Laya 原生决策头 | validation | 0.8790 | 0.8583 | 0.0120 | 15.5 ms（GPU） |
-| TF-IDF + Logistic | test | 0.8982 | 0.8756 | 0.1011 | 0.310 ms（CPU） |
-| Laya 原生决策头 | test | 0.8763 | 0.8556 | 0.0248 | 14.5 ms（GPU） |
+| TF-IDF(1,3) + Logistic C=4 | validation | 0.9125 | 0.8965 | 0.0721 | 0.437 ms（CPU） |
+| Laya E_extended | validation | 0.9048 | 0.8902 | 0.0184 | 15.9 ms（GPU） |
+| TF-IDF(1,3) + Logistic C=4 | test | 0.9111 | **0.8943** | 0.0656 | 0.450 ms（CPU） |
+| Laya E_extended | test | 0.8892 | **0.8709** | **0.0188** | 14.8 ms（GPU） |
 
-两种模型的运行硬件不同，耗时不作直接高低判断。Pass 1 已通过 35 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测逐字节复跑检查。
+Laya 的 test Macro-F1 比优化基线低 0.0234，但 ECE 低 0.0468，概率校准明显更好；不得将其表述为主指标超过基线。这里比较的是已校准 Laya 与未额外校准的 TF-IDF，ECE 优势应结合这一口径理解。两种模型的硬件不同，耗时不作直接高低判断。
+
+最终产物位于 `artifacts/final/laya/`、`artifacts/final/baseline/`、`artifacts/final/analysis_validation/` 和 `artifacts/final/figures/`。当前代码已通过 96 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测逐字节复跑检查。

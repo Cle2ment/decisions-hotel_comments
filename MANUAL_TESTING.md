@@ -50,7 +50,8 @@ uv run python scripts/prepare_data.py \
 
 uv run python scripts/run_baseline.py \
   --data-dir ../artifacts/data \
-  --output-dir ../artifacts/manual_baseline
+  --output-dir ../artifacts/manual_baseline \
+  --ngram-range 1 3 --C 4.0
 ```
 
 检查 `../artifacts/data/audit.json`：
@@ -60,7 +61,7 @@ uv run python scripts/run_baseline.py \
 - 三个 `cross_split_text_overlap` 均为 0；
 - 所有 `checks` 均为 `true`。
 
-基线输出位于 `../artifacts/manual_baseline/`。当前参考结果：validation Macro-F1 约 0.8779，test Macro-F1 约 0.8756；小幅环境差异可接受。
+基线输出位于 `../artifacts/manual_baseline/`。最终参考结果：validation Macro-F1 约 0.8965，test Macro-F1 约 0.8943；小幅环境差异可接受。
 
 ## 4. 完整训练、校准与评测
 
@@ -69,7 +70,7 @@ uv run python scripts/run_baseline.py \
 ```bash
 uv run python scripts/train_laya.py \
   --out ../artifacts/runs/manual \
-  --epochs 3 --micro-batch 1 --device cuda
+  --epochs 6 --head-lr 0.0005 --micro-batch 1 --device cuda
 ```
 
 训练结束后检查 `../artifacts/runs/manual/`：
@@ -105,7 +106,7 @@ uv run python scripts/analyze_errors.py \
 
 应生成 `slice_metrics.json`、`slice_predictions.csv` 和 `failure_cases.csv`。这些分片是规则候选，失败原因仍需人工复核，不能把字符串命中当作人工标注结论。
 
-当前 Pass 1 参考值：Laya validation Macro-F1 约 0.8583、ECE 约 0.0120；test Macro-F1 约 0.8556、ECE 约 0.0248。后续优化会以新的最终产物更新参考值。
+最终冻结参考值：Laya validation Macro-F1 约 0.8902、ECE 约 0.0184；test Macro-F1 约 0.8709、ECE 约 0.0188。最终 test 低于优化基线的 Macro-F1，但 ECE 明显更低。
 
 ### 候选矩阵的暂停与恢复
 
