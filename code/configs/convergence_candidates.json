@@ -1,0 +1,20 @@
+{
+  "description": "深度优化收敛轮：固定 seed13/micro_batch1/grad_accum32/max_len512/FP32/negative_loss_weight1/wd0.01，epochs20 + 早停（patience4，至少完成10轮才允许停）",
+  "base": {
+    "epochs": 20,
+    "micro_batch": 1,
+    "grad_accum": 32,
+    "seed": 13,
+    "max_len": 512,
+    "amp": false,
+    "log_every": 1000,
+    "weight_decay": 0.01,
+    "negative_loss_weight": 1.0,
+    "early_stop_patience": 4,
+    "early_stop_min_epochs": 10
+  },
+  "candidates": [
+    { "name": "H_cosine20", "head_lr": 5e-4, "lr_schedule": "cosine" },
+    { "name": "I_constant20", "head_lr": 2e-4, "lr_schedule": "constant" }
+  ]
+}

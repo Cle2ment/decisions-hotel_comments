@@ -71,6 +71,11 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--negative-loss-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--lr-schedule", default="cosine", choices=["cosine", "constant"]
+    )
+    parser.add_argument("--early-stop-patience", type=int, default=0)
+    parser.add_argument("--early-stop-min-epochs", type=int, default=10)
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
 
@@ -107,6 +112,9 @@ def main() -> int:
         seed=args.seed,
         log_every=args.log_every,
         negative_loss_weight=args.negative_loss_weight,
+        lr_schedule=args.lr_schedule,
+        early_stop_patience=args.early_stop_patience,
+        early_stop_min_epochs=args.early_stop_min_epochs,
     )
     summary = train_head(
         agent, load_split_csv(train_csv), load_split_csv(val_csv), config, args.out

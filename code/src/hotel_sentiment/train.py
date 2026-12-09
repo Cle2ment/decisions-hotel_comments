@@ -59,6 +59,9 @@ class TrainConfig:
     amp: bool = False  # 先验证 FP32
     log_every: int = 100
     negative_loss_weight: float = 1.0  # 负类样本损失权重；1.0 = 与既有行为完全一致
+    lr_schedule: str = "cosine"  # "cosine"（原行为）| "constant"
+    early_stop_patience: int = 0  # 0 = 不早停（原行为）；>0 时按验证 Macro-F1 早停
+    early_stop_min_epochs: int = 10  # 至少完成该轮数后才允许 patience 触发停止
 
     def validate(self) -> None:
         if self.max_len != MAX_LEN:
@@ -73,6 +76,42 @@ class TrainConfig:
             raise ValueError(
                 f"negative_loss_weight 必须为有限正数，得到 {self.negative_loss_weight}"
             )
+        if self.lr_schedule not in ("cosine", "constant"):
+            raise ValueError(
+                f"lr_schedule 只支持 cosine/constant，得到 {self.lr_schedule!r}"
+            )
+        if (
+            isinstance(self.early_stop_patience, bool)
+            or self.early_stop_patience < 0
+            or isinstance(self.early_stop_min_epochs, bool)
+            or self.early_stop_min_epochs < 1
+        ):
+            raise ValueError(
+                "early_stop_patience 必须 >=0，early_stop_min_epochs 必须 >=1"
+            )
+
+
+def build_scheduler(
+    optimizer: torch.optim.Optimizer, config: TrainConfig, total_updates: int
+):
+    """按 config.lr_schedule 构建调度器；cosine 与原实现逐位一致。"""
+    if config.lr_schedule == "constant":
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _step: 1.0)
+    return torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=total_updates, eta_min=1e-6
+    )
+
+
+def should_early_stop(
+    completed_epochs: int, epochs_since_best: int, patience: int, min_epochs: int
+) -> bool:
+    """早停判定：patience=0 永不停止；至少完成 min_epochs 轮后才允许停止。
+
+    min_epochs 防止训练仍在上升期时被 patience 过早截断（如第 6 轮仍在新高）。
+    """
+    if patience <= 0:
+        return False
+    return completed_epochs >= min_epochs and epochs_since_best >= patience
 
 
 _LAYA_MASKED = -1e4  # 与 laya.train.soft_ce_loss 的屏蔽值一致
@@ -216,9 +255,7 @@ def train_head(
     )
     steps_per_epoch = math.ceil(len(train_items) / config.micro_batch)
     total_updates = math.ceil(steps_per_epoch / config.grad_accum) * config.epochs
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=total_updates, eta_min=1e-6
-    )
+    scheduler = build_scheduler(optimizer, config, total_updates)
 
     torch.manual_seed(config.seed)
     model.to(device).train()
@@ -228,6 +265,7 @@ def train_head(
     epoch_losses: list[float] = []
     val_history: list[dict[str, Any]] = []
     best = {"macro_f1": -1.0, "epoch": -1, "state": None}
+    stop_reason = "max_epochs"
 
     for epoch in range(config.epochs):
         model.train()
@@ -276,6 +314,7 @@ def train_head(
 
         epoch_loss = float(np.mean(step_losses[-steps_per_epoch:]))
         epoch_losses.append(epoch_loss)
+        current_lr = float(optimizer.param_groups[0]["lr"])
         val_logits = compute_logits(
             model, tok, val_items, device, config.max_len, head_max_len
         )
@@ -288,12 +327,13 @@ def train_head(
                 "train_loss": epoch_loss,
                 "val_macro_f1": val_f1,
                 "val_accuracy": val_acc,
+                "lr": current_lr,
                 "seconds": round(time.perf_counter() - t0, 2),
             }
         )
         print(
             f"epoch {epoch + 1}/{config.epochs} mean loss {epoch_loss:.4f} "
-            f"val Macro-F1 {val_f1:.4f} val Acc {val_acc:.4f}",
+            f"val Macro-F1 {val_f1:.4f} val Acc {val_acc:.4f} lr {current_lr:.2e}",
             flush=True,
         )
         if val_f1 > best["macro_f1"]:
@@ -302,6 +342,20 @@ def train_head(
                 "epoch": epoch + 1,
                 "state": head_state_dict(model),
             }
+        epochs_since_best = (epoch + 1) - best["epoch"]
+        if should_early_stop(
+            completed_epochs=epoch + 1,
+            epochs_since_best=epochs_since_best,
+            patience=config.early_stop_patience,
+            min_epochs=config.early_stop_min_epochs,
+        ):
+            stop_reason = "early_stop_patience"
+            print(
+                f"early stop at epoch {epoch + 1}: best epoch {best['epoch']}, "
+                f"patience {config.early_stop_patience} exhausted",
+                flush=True,
+            )
+            break
 
     # 恢复验证集 Macro-F1 最佳的决策头
     assert best["state"] is not None
@@ -342,6 +396,11 @@ def train_head(
         "val_skipped": val_skipped,
         "n_train": len(train_items),
         "n_val": len(val_items),
+        "stopped_epoch": len(epoch_losses),
+        "stop_reason": stop_reason,
+        "lr_schedule": config.lr_schedule,
+        "early_stop_patience": config.early_stop_patience,
+        "early_stop_min_epochs": config.early_stop_min_epochs,
     }
     with open(out / "history.json", "w", encoding="utf-8") as f:
         json.dump(history, f, ensure_ascii=False)
@@ -353,6 +412,9 @@ def train_head(
         "best_epoch": best["epoch"],
         "best_val_macro_f1": best["macro_f1"],
         "negative_loss_weight": config.negative_loss_weight,
+        "lr_schedule": config.lr_schedule,
+        "stopped_epoch": len(epoch_losses),
+        "stop_reason": stop_reason,
         "calibrated_val_macro_f1": calibrated_f1,
         "val_ece_15bins": ece,
         "temperature": temperature,
