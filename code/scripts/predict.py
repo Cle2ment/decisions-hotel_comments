@@ -1,7 +1,8 @@
-"""离线预测入口：CSV(id,review) -> CSV(id,prediction,confidence)。
+"""离线预测入口：CSV(id,review) -> 教师格式 CSV(id,pred_label,confidence,latency_ms) + meta.json。
 
-用法:
-    uv run python scripts/predict.py --input in.csv --output out.csv
+用法（教师统一调用格式）:
+    uv run python scripts/predict.py --topic 1 --input in.csv --output out.csv \
+        --batch_size 1 --device cuda
 默认 HF_HUB_OFFLINE=1，仅使用本地快照与 artifacts/final/laya 产物。
 """
 
@@ -19,8 +20,22 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--topic", type=int, default=1, choices=[1])
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--batch_size",
+        "--batch-size",
+        dest="batch_size",
+        type=int,
+        default=1,
+        choices=[1, 2],
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="显式本地快照目录；默认由 --cache-dir 解析固定 revision 快照",
+    )
     parser.add_argument("--run-dir", default=str(ROOT / "artifacts" / "final" / "laya"))
     parser.add_argument("--cache-dir", default=str(ROOT / "artifacts" / "hf_cache"))
     parser.add_argument("--device", default=None)
@@ -34,14 +49,23 @@ def main() -> int:
     if not args.online:
         predict_mod.enable_offline()
 
-    from hotel_sentiment.modeling import snapshot_dir
+    if args.model:
+        snap = Path(args.model)
+    else:
+        from hotel_sentiment.modeling import snapshot_dir
 
-    snap = snapshot_dir(args.cache_dir)
+        snap = snapshot_dir(args.cache_dir)
     if not snap.exists():
         print(f"本地快照不存在: {snap}；离线模式无法下载", file=sys.stderr)
         return 2
     summary = predict_mod.predict_csv(
-        snap, args.run_dir, args.input, args.output, device=args.device
+        snap,
+        args.run_dir,
+        args.input,
+        args.output,
+        device=args.device,
+        topic=args.topic,
+        batch_size=args.batch_size,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print("PREDICT OK")

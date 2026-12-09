@@ -1,13 +1,19 @@
-"""离线预测：CSV(id,review) -> CSV(id,prediction,confidence)。
+"""离线预测：CSV(id,review) -> 教师格式 CSV(id,pred_label,confidence,latency_ms) + meta.json。
 
-prediction 取数据标签约定：1=正向，0=负向；confidence 为温度校准后
+pred_label 取数据标签约定：1=正向，0=负向；confidence 为温度校准后
 预测类别的概率。默认强制 HF_HUB_OFFLINE=1，只从本地快照与运行目录加载。
 
 输入边界（Pass3 加固，与 evaluate 同口径）：
 - review 先 fillna('').astype(str)；空文件、重复 id 明确报错；
 - 空或纯空白评论不送入模型，走确定性“无文本证据”回退：
-  prob_positive=0.5，按 metrics.predict_labels 阈值规则 prediction=1，
-  confidence=0.5；不猜测情感、不调用在线 API。
+  prob_positive=0.5，按 metrics.predict_labels 阈值规则 pred_label=1，
+  confidence=0.5，latency_ms=0；不猜测情感、不调用在线 API。
+
+耗时口径（写入逐行 latency_ms 与 meta）：
+- batch=1：每行记录 编码+前向+温度概率 的逐条耗时，GPU 每条同步；
+- batch=2：按批次计时，批内两行记录同一个“所属批次总耗时”（批次口径，
+  不拆分伪造逐条值）；空回退行 latency=0；模型加载时间单列于 meta。
+- id/pred_label/confidence 跨复跑必须一致；latency_ms 为真实测量，不复现。
 """
 
 from __future__ import annotations
@@ -46,14 +52,17 @@ def is_empty_review(review: str) -> bool:
 
 
 def read_prediction_input(
-    path: str | Path, required: tuple[str, ...] = ("id", "review")
+    path: str | Path,
+    required: tuple[str, ...] = ("id", "review"),
+    encoding: str = "utf-8-sig",
 ) -> pd.DataFrame:
     """读取并校验预测/评测输入：review 归一化，空文件与重复 id 报错。
 
+    默认 ``encoding="utf-8-sig"``，同时兼容 UTF-8 与 UTF-8-BOM（教师口径）。
     ``keep_default_na=False``：字面 "NA"/"NULL"/"None"/"nan"/"N/A" 等仍是
     普通评论文本（非空，送模型）；只有真正的空字段才是 ""，走回退。
     """
-    df = pd.read_csv(path, keep_default_na=False)
+    df = pd.read_csv(path, keep_default_na=False, encoding=encoding)
     missing = set(required) - set(df.columns)
     if missing:
         raise ValueError(f"{path} 缺少列 {sorted(missing)}，实际: {list(df.columns)}")
@@ -167,26 +176,93 @@ def predict_with_fallback(
     return probs, preds, mask
 
 
+def predict_with_fallback_timed(
+    agent,
+    reviews: list[str],
+    temperature: float,
+    head_max_len: int,
+    max_len: int,
+    batch_size: int = 1,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """带逐行耗时的预测：返回 ((N,2) 概率, prediction, fallback_mask, latency_ms)。
+
+    耗时口径（真实测量，不伪造）：
+    - batch=1：每行记录该行 编码+前向+温度概率 的耗时，GPU 每条同步；
+    - batch=2：按批次计时（批内编码+前向+温度概率+GPU 同步），批内每行
+      记录同一个“所属批次总耗时”；不与 batch=1 的逐条口径混用比较。
+    空/纯空白行走确定性回退（prob 0.5/0.5），latency=0。
+    """
+    if batch_size not in (1, 2):
+        raise ValueError(f"batch_size 只允许 1 或 2，得到 {batch_size}")
+    mask = fallback_mask(reviews)
+    probs = np.full((len(reviews), 2), FALLBACK_PROB_POSITIVE, dtype=np.float64)
+    latencies = np.zeros(len(reviews), dtype=np.float64)
+    nonempty_idx = np.nonzero(~mask)[0]
+    is_cuda = getattr(agent.device, "type", None) == "cuda"
+    for start in range(0, nonempty_idx.size, batch_size):
+        idx = nonempty_idx[start : start + batch_size]
+        chunk = [reviews[i] for i in idx]
+        t0 = time.perf_counter()
+        items, skipped = build_items(
+            agent.tok, chunk, [1] * len(chunk), max_len, head_max_len
+        )
+        if len(items) != len(chunk):
+            raise ValueError(
+                f"有评论无法编码（{skipped}），批内 {len(chunk)} 条仅 {len(items)} 条可用"
+            )
+        logits = compute_logits(
+            agent.model,
+            agent.tok,
+            items,
+            agent.device,
+            max_len,
+            head_max_len,
+            batch_size=batch_size,
+        )
+        batch_probs = apply_temperature(logits, temperature)
+        if is_cuda:
+            torch.cuda.synchronize()
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        probs[idx] = batch_probs
+        latencies[idx] = elapsed_ms  # batch=1 即逐条耗时；batch=2 为批次口径
+    preds = predict_labels(probs[:, 0])
+    return probs, preds, mask, latencies
+
+
 def predict_csv(
     model_dir: str | Path,
     run_dir: str | Path,
     input_csv: str | Path,
     output_csv: str | Path,
     device: str | None = None,
+    topic: int = 1,
+    batch_size: int = 1,
 ) -> dict:
-    """完整离线预测流程，返回运行摘要。"""
+    """完整离线预测流程：写教师格式 CSV + ``<output>.meta.json``，返回运行摘要。
+
+    输出固定列 ``id,pred_label,confidence,latency_ms``；行序与输入 id 一致。
+    id/pred_label/confidence 跨复跑一致；latency_ms 与 meta 耗时为真实测量。
+    """
+    from .teacher_io import build_meta, write_meta, write_teacher_output
+
+    if topic != 1:
+        raise ValueError(f"当前只支持 --topic 1，得到 {topic}")
+    if batch_size not in (1, 2):
+        raise ValueError(f"batch_size 只允许 1 或 2，得到 {batch_size}")
+
     agent, run_config, temperature, load_seconds = load_run(model_dir, run_dir, device)
 
     df = read_prediction_input(input_csv)
     reviews = df["review"].tolist()
 
     t0 = time.perf_counter()
-    probs, preds, mask = predict_with_fallback(
+    probs, preds, mask, latencies = predict_with_fallback_timed(
         agent,
         reviews,
         temperature,
         head_max_len=run_config["head_max_len"],
         max_len=run_config["max_len"],
+        batch_size=batch_size,
     )
     if agent.device.type == "cuda":
         torch.cuda.synchronize()
@@ -194,17 +270,33 @@ def predict_csv(
 
     confs = probs.max(axis=-1)  # softmax 原始两列取 max，与加固前逐位一致
     out = pd.DataFrame(
-        {"id": df["id"], "prediction": preds, "confidence": np.round(confs, 6)}
+        {
+            "id": df["id"],
+            "pred_label": preds,
+            "confidence": np.round(confs, 6),
+            "latency_ms": np.round(latencies, 3),
+        }
     )
-    out_path = Path(output_csv)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out.to_csv(out_path, index=False)
+    out_path = write_teacher_output(out, output_csv)
+    meta = build_meta(
+        topic=topic,
+        num_samples=len(out),
+        batch_size=batch_size,
+        device=str(agent.device),
+        model_load_sec=load_seconds,
+        inference_sec=infer_seconds,
+    )
+    meta_path = write_meta(meta, out_path)
     return {
         "rows": len(out),
         "output": str(out_path),
-        "load_seconds": round(load_seconds, 2),
-        "infer_seconds": round(infer_seconds, 2),
-        "ms_per_row": round(infer_seconds / max(1, len(out)) * 1000, 1),
+        "meta": str(meta_path),
+        "meta_content": meta,
         "temperature": temperature,
         "empty_review_fallback_count": int(mask.sum()),
+        "latency_scope": (
+            "batch=1 逐条：编码+前向+温度概率，GPU 每条同步"
+            if batch_size == 1
+            else "batch=2 批次口径：批内每行记录所属批次总耗时，GPU 每批同步"
+        ),
     }

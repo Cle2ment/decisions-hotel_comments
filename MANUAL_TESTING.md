@@ -119,7 +119,7 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run python \
 
 `--resume` 跳过五类产物齐全的候选，并清理后重跑不完整目录；每个候选完成后都会更新 `runner_manifest.json`。本机本次停止边界和后续命令保存在 `artifacts/runs/laya_candidates/RESUME.md`，该文件属于本地产物，不进入 Git。
 
-## 5. 手动输入并验证完全离线预测
+## 5. 手动输入并验证完全离线预测（教师格式）
 
 创建三条测试评论：
 
@@ -133,30 +133,54 @@ manual-003,"位置不错，但是前台服务让人失望。"
 CSV
 ```
 
-运行两次预测。脚本默认设置 `HF_HUB_OFFLINE=1`，无需额外联网参数：
+按教师统一调用格式运行两次预测。脚本默认设置 `HF_HUB_OFFLINE=1`，无需额外联网参数：
 
 ```bash
-uv run python scripts/predict.py \
+uv run python scripts/predict.py --topic 1 \
   --run-dir ../artifacts/runs/manual \
   --input ../artifacts/manual/input.csv \
-  --output ../artifacts/manual/predictions_a.csv --device cuda
+  --output ../artifacts/manual/predictions_a.csv --batch_size 1 --device cuda
 
-uv run python scripts/predict.py \
+uv run python scripts/predict.py --topic 1 \
   --run-dir ../artifacts/runs/manual \
   --input ../artifacts/manual/input.csv \
-  --output ../artifacts/manual/predictions_b.csv --device cuda
-
-sha256sum ../artifacts/manual/predictions_a.csv ../artifacts/manual/predictions_b.csv
+  --output ../artifacts/manual/predictions_b.csv --batch_size 1 --device cuda
 ```
 
-两个哈希应完全一致。再检查输出：
+输出为教师固定 4 列 `id,pred_label,confidence,latency_ms`，同目录写 `predictions_a.csv.meta.json`（键：`topic,num_samples,batch_size,device,model_load_sec,inference_sec,avg_inference_ms`）。`latency_ms` 与 meta 耗时是真实测量（含首条 CUDA 预热），跨复跑不逐字节一致；一致性验收只针对 `id,pred_label,confidence`：
 
 ```bash
 cat ../artifacts/manual/predictions_a.csv
-uv run python -c "import pandas as pd; p=pd.read_csv('../artifacts/manual/predictions_a.csv'); assert len(p)==3; assert p.id.is_unique; assert set(p.prediction)<={0,1}; assert p.confidence.between(0.5,1).all(); print('PREDICTION CHECK OK')"
+uv run python - <<'PY'
+import pandas as pd
+a = pd.read_csv('../artifacts/manual/predictions_a.csv', encoding='utf-8-sig')
+b = pd.read_csv('../artifacts/manual/predictions_b.csv', encoding='utf-8-sig')
+assert list(a.columns) == ['id', 'pred_label', 'confidence', 'latency_ms']
+assert len(a) == 3 and a.id.is_unique
+assert set(a.pred_label) <= {0, 1}
+assert a.confidence.between(0.5, 1).all()
+assert (a.latency_ms >= 0).all()
+assert a[['id', 'pred_label', 'confidence']].equals(b[['id', 'pred_label', 'confidence']])
+print('PREDICTION CHECK OK')
+PY
 ```
 
-输出只包含 `id,prediction,confidence`。通常前两条分别预测正向、负向；第三条用于观察转折评论，不把人工预期当作程序正确性的唯一判据。
+通常前两条分别预测正向、负向；第三条用于观察转折评论，不把人工预期当作程序正确性的唯一判据。
+
+用教师样例做端到端格式校验与答案自测（`data/topic1/` 为 10 条样例；正式 PK 为同格式 120 条）：
+
+```bash
+uv run python scripts/evaluate_topic1_sample.py --topic 1 --check-only \
+  --input ../data/topic1/sample_input.csv \
+  --submissions my_team=../artifacts/topic1_sample/pred.csv
+
+uv run python scripts/evaluate_topic1_sample.py --topic 1 \
+  --answer ../data/topic1/sample_answer.csv \
+  --submissions my_team=../artifacts/topic1_sample/pred.csv \
+  --out ../artifacts/topic1_sample/self_eval.json
+```
+
+`--check-only` 校验输出列、行数、id 顺序、标签集合、概率范围、latency 与 meta 字段一致性，官方的 `data/topic1/sample_output.csv` 也必须通过；带 `--answer` 时输出 Accuracy、Macro-F1、两类召回率、15 箱 ECE 及 category/difficulty 分层 Accuracy（指标复用 `hotel_sentiment.metrics`）。`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
 
 ## 6. 可选：检查报告用图的生成工程
 
@@ -175,5 +199,5 @@ uv run python scripts/generate_figures.py \
 - **CUDA 显示 False**：不要改批大小或换模型；先确认 `uv sync --locked` 成功，且 PyTorch 为 `2.11.0+cu128`。
 - **离线时提示快照不存在**：先联网运行一次 `smoke_model.py`，确认下载完整后再离线预测。
 - **显存不足**：关闭其他占显存的程序，保持 `--micro-batch 1`；不要偏离课程输入配置。
-- **空评论、纯空白或 CSV 空字段**：程序不调用模型，按“无文本证据”返回双类概率 0.5；依既定阈值输出 `prediction=1, confidence=0.500000`。非空评论仍走原模型。
+- **空评论、纯空白或 CSV 空字段**：程序不调用模型，按“无文本证据”返回双类概率 0.5；依既定阈值输出 `pred_label=1, confidence=0.500000, latency_ms=0`。非空评论仍走原模型。
 - **手动训练结果略有波动**：以验证集选优和完整日志为准，不用测试集反复调参；正式复验使用已保存的决策头和温度。
