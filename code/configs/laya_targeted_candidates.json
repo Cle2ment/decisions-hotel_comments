@@ -1,0 +1,19 @@
+{
+  "description": "Pass2 最终定向候选（最后一次超参搜索）：固定 lr5e-4/wd0.01/seed13/micro_batch1/grad_accum32/max_len512/FP32，只动 epochs 与 negative_loss_weight",
+  "base": {
+    "epochs": 4,
+    "micro_batch": 1,
+    "grad_accum": 32,
+    "seed": 13,
+    "max_len": 512,
+    "amp": false,
+    "log_every": 500,
+    "head_lr": 5e-4,
+    "weight_decay": 0.01
+  },
+  "candidates": [
+    { "name": "E_extended", "epochs": 6, "negative_loss_weight": 1.0 },
+    { "name": "F_neg1.25", "negative_loss_weight": 1.25 },
+    { "name": "G_neg1.5", "negative_loss_weight": 1.5 }
+  ]
+}

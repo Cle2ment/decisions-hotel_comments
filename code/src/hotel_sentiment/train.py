@@ -58,6 +58,7 @@ class TrainConfig:
     head_max_len: int | None = None  # None 时用 checkpoint 自带值
     amp: bool = False  # 先验证 FP32
     log_every: int = 100
+    negative_loss_weight: float = 1.0  # 负类样本损失权重；1.0 = 与既有行为完全一致
 
     def validate(self) -> None:
         if self.max_len != MAX_LEN:
@@ -66,6 +67,38 @@ class TrainConfig:
             raise ValueError(f"micro_batch 只允许 1 或 2，得到 {self.micro_batch}")
         if self.epochs < 1 or self.grad_accum < 1:
             raise ValueError("epochs 和 grad_accum 必须为正整数")
+        if not (self.negative_loss_weight > 0) or not math.isfinite(
+            self.negative_loss_weight
+        ):
+            raise ValueError(
+                f"negative_loss_weight 必须为有限正数，得到 {self.negative_loss_weight}"
+            )
+
+
+_LAYA_MASKED = -1e4  # 与 laya.train.soft_ce_loss 的屏蔽值一致
+
+
+def weighted_soft_ce_loss(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    negative_loss_weight: float = 1.0,
+) -> torch.Tensor:
+    """按样本加权的软交叉熵；权重 1.0 时与 laya 原生 soft_ce_loss 完全一致。
+
+    逐样本损失与原生相同（``-(target * logp * mask).sum(-1)``，logp 用同一
+    -1e4 屏蔽）；样本权重 = 1 + (w-1) * target[option1=negative]，即只有
+    负类样本的损失项被乘上 w。归一化固定除以样本数 N（不是权重和）：
+    梯度尺度明确为 ∂loss/∂per_i = w_i/N——负类样本梯度恒为未加权的 w 倍。
+    若除以权重和，micro_batch=1 时 w_i/Σw ≡ 1，加权会完全失效
+    （实测 w=1.25 与未加权逐位一致），故不采用。
+    """
+    if negative_loss_weight == 1.0:
+        return soft_ce_loss(logits, target, mask)
+    logp = torch.log_softmax(logits.masked_fill(~mask, _LAYA_MASKED), -1)
+    per_sample = -(target * logp * mask).sum(-1)
+    weight = 1.0 + (negative_loss_weight - 1.0) * target[:, 1]
+    return (per_sample * weight).sum() / per_sample.numel()
 
 
 def macro_f1(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -217,10 +250,11 @@ def train_head(
                 batch["qtype"].to(device),
                 detach_encoder=True,
             )
-            loss = soft_ce_loss(
+            loss = weighted_soft_ce_loss(
                 logits.float(),
                 batch["target"].to(device),
                 batch["marker_mask"].to(device),
+                negative_loss_weight=config.negative_loss_weight,
             )
             window_start = (step // config.grad_accum) * config.grad_accum
             window_size = min(config.grad_accum, steps_per_epoch - window_start)
@@ -318,6 +352,7 @@ def train_head(
         "n_val": len(val_items),
         "best_epoch": best["epoch"],
         "best_val_macro_f1": best["macro_f1"],
+        "negative_loss_weight": config.negative_loss_weight,
         "calibrated_val_macro_f1": calibrated_f1,
         "val_ece_15bins": ece,
         "temperature": temperature,

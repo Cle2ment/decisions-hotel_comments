@@ -70,13 +70,16 @@ def candidate_train_config(matrix: dict, candidate: dict):
 
 
 def equivalent_command(candidate: dict, config, out_dir: Path) -> str:
-    return (
+    cmd = (
         "uv run python scripts/train_laya.py"
         f" --out {out_dir} --epochs {config.epochs} --micro-batch {config.micro_batch}"
         f" --grad-accum {config.grad_accum} --head-lr {config.head_lr}"
         f" --weight-decay {config.weight_decay} --seed {config.seed}"
         f" --log-every {config.log_every} --device cuda"
     )
+    if config.negative_loss_weight != 1.0:
+        cmd += f" --negative-loss-weight {config.negative_loss_weight}"
+    return cmd
 
 
 def rank_key(entry: dict) -> tuple:

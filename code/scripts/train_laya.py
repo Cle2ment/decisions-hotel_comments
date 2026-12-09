@@ -70,6 +70,7 @@ def main() -> int:
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument("--log-every", type=int, default=100)
+    parser.add_argument("--negative-loss-weight", type=float, default=1.0)
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
 
@@ -105,6 +106,7 @@ def main() -> int:
         weight_decay=args.weight_decay,
         seed=args.seed,
         log_every=args.log_every,
+        negative_loss_weight=args.negative_loss_weight,
     )
     summary = train_head(
         agent, load_split_csv(train_csv), load_split_csv(val_csv), config, args.out
