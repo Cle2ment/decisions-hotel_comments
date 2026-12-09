@@ -3,12 +3,12 @@
 用法（与教师评测脚本同风格，在 code/ 下运行）:
     # 1. 仅校验输出格式（需要 --input）
     uv run python scripts/evaluate_topic1_sample.py --topic 1 --check-only \
-        --input ../data/topic1/sample_input.csv \
+        --input ../data/sample_input.csv \
         --submissions my_team=out.csv
 
     # 2. 用示例答案试算 Accuracy/Macro-F1/两类召回/ECE-15 与分层 Accuracy
     uv run python scripts/evaluate_topic1_sample.py --topic 1 \
-        --answer ../data/topic1/sample_answer.csv \
+        --answer ../data/sample_answer.csv \
         --submissions my_team=out.csv --out report.json
 
 --submissions 接受一个或多个 ``name=path``；单提交即可。

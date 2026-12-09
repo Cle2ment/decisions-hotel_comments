@@ -13,7 +13,7 @@ from hotel_sentiment import teacher_io
 from hotel_sentiment.metrics import compute_metrics
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-TOPIC1_DIR = REPO_ROOT / "data" / "topic1"
+DATA_DIR = REPO_ROOT / "data"
 
 
 def make_submission(tmp_path, rows, meta=None, name="out.csv"):
@@ -86,9 +86,9 @@ def test_build_meta_avg_consistent():
 
 
 def test_validate_official_sample_output_passes():
-    """官方 data/topic1/sample_output.csv + meta 必须通过格式检查。"""
+    """官方 data/sample_output.csv + meta 必须通过格式检查。"""
     report = teacher_io.validate_submission(
-        TOPIC1_DIR / "sample_input.csv", TOPIC1_DIR / "sample_output.csv"
+        DATA_DIR / "sample_input.csv", DATA_DIR / "sample_output.csv"
     )
     assert report["ok"], report["errors"]
     assert report["rows"] == 10
@@ -277,7 +277,7 @@ def test_score_submission_id_mismatch_rejected(tmp_path):
 def test_score_official_sample_answer(tmp_path):
     """官方样例：sample_output 对 sample_answer 评分可运行且指标在合法范围。"""
     result = teacher_io.score_submission(
-        TOPIC1_DIR / "sample_answer.csv", TOPIC1_DIR / "sample_output.csv"
+        DATA_DIR / "sample_answer.csv", DATA_DIR / "sample_output.csv"
     )
     assert 0.0 <= result["accuracy"] <= 1.0
     assert 0.0 <= result["macro_f1"] <= 1.0

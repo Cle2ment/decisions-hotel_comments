@@ -1,6 +1,6 @@
 """课题一教师格式 I/O：官方输出 CSV、meta.json 的读写、合规校验与答案评分。
 
-教师硬格式（见 ``data/topic1/README.md``）：
+教师硬格式（见 ``data/README.md``）：
 - 输入：UTF-8 / UTF-8-BOM CSV，固定 2 列 ``id,review``；
 - 输出：固定 4 列 ``id,pred_label,confidence,latency_ms``，行序与输入 id 一致；
 - 同目录 ``<output>.meta.json``，键固定为

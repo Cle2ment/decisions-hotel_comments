@@ -38,7 +38,7 @@ uv run python scripts/generate_figures.py --run-dir ../artifacts/final/laya --ba
 
 ```bash
 uv run python scripts/predict.py --topic 1 \
-  --input ../data/topic1/sample_input.csv \
+  --input ../data/sample_input.csv \
   --output ../artifacts/topic1_sample/pred.csv \
   --batch_size 1 --device cuda
 ```
@@ -47,15 +47,15 @@ uv run python scripts/predict.py --topic 1 \
 
 ```bash
 uv run python scripts/evaluate_topic1_sample.py --topic 1 --check-only \
-  --input ../data/topic1/sample_input.csv \
+  --input ../data/sample_input.csv \
   --submissions my_team=../artifacts/topic1_sample/pred.csv
 
 uv run python scripts/evaluate_topic1_sample.py --topic 1 \
-  --answer ../data/topic1/sample_answer.csv \
+  --answer ../data/sample_answer.csv \
   --submissions my_team=../artifacts/topic1_sample/pred.csv
 ```
 
-`data/topic1/` 为教师样例（正式 PK 为同格式 120 条）；`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
+`data/` 为教师样例（正式 PK 为同格式 120 条）；`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
 
 质量检查：
 

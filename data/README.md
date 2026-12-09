@@ -34,16 +34,16 @@ SAMPLE1_02,0,0.9510,16.10
 ```bash
 # 1. 统一调用格式（教师示例为 python3 predict.py --topic 1 --input ... --output ... --batch_size 1 --device cuda）
 uv run python scripts/predict.py --topic 1 \
-    --input ../data/topic1/sample_input.csv \
+    --input ../data/sample_input.csv \
     --output ../artifacts/topic1_sample/pred.csv --batch_size 1 --device cuda
 
 # 2. 一键校验输出格式是否 100% 合规（含 meta 字段一致性）
 uv run python scripts/evaluate_topic1_sample.py --topic 1 --check-only \
-    --input ../data/topic1/sample_input.csv \
+    --input ../data/sample_input.csv \
     --submissions my_team=../artifacts/topic1_sample/pred.csv
 
 # 3. 用示例答案本地试算 Accuracy / Macro-F1 / 两类召回 / ECE-15 与 category/difficulty 分层准确率
 uv run python scripts/evaluate_topic1_sample.py --topic 1 \
-    --answer ../data/topic1/sample_answer.csv \
+    --answer ../data/sample_answer.csv \
     --submissions my_team=../artifacts/topic1_sample/pred.csv
 ```
