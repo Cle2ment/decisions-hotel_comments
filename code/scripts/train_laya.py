@@ -56,7 +56,7 @@ def make_smoke_split(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", default=str(ROOT / "artifacts" / "data"))
-    parser.add_argument("--out", default=str(ROOT / "artifacts" / "runs" / "pass1"))
+    parser.add_argument("--out", default=str(ROOT / "artifacts" / "runs" / "repro"))
     parser.add_argument("--cache-dir", default=str(ROOT / "artifacts" / "hf_cache"))
     parser.add_argument(
         "--smoke", action="store_true", help="划分不存在时用少量原始样本冒烟"

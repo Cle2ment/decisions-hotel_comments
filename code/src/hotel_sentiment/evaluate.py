@@ -22,6 +22,7 @@ from laya.train import encode_item, encode_state, make_item, to_internal
 from .calibration import apply_temperature
 from .metrics import compute_metrics, predict_labels
 from .modeling import SENTIMENT_QUESTION
+from .predict import FALLBACK_PROB_POSITIVE, fallback_mask, read_prediction_input
 
 ROW_COLUMNS = [
     "id",
@@ -114,24 +115,32 @@ def evaluate_split(
     split_name: str,
     bf16: bool = False,
 ) -> dict[str, Any]:
-    """评测一个划分，写逐条 CSV 与 metrics.json，返回 metrics dict。"""
-    df = pd.read_csv(split_csv)
-    if not {"id", "review", "label"} <= set(df.columns):
-        raise ValueError(
-            f"{split_csv} 必须包含 id,review,label 列，实际: {list(df.columns)}"
-        )
+    """评测一个划分，写逐条 CSV 与 metrics.json，返回 metrics dict。
+
+    输入边界与 predict 同口径：review fillna('').astype(str)，空文件/重复 id
+    报错；空或纯空白评论不送入模型，走 prob_positive=0.5 的确定性回退
+    （prediction=1, confidence=0.5, latency=0.0），计数写入 metadata。
+    """
+    df = read_prediction_input(split_csv, required=("id", "review", "label"))
     reviews = df["review"].tolist()
     labels = df["label"].astype(int).tolist()
 
-    prob_pos, latencies = evaluate_rows(
-        agent,
-        reviews,
-        labels,
-        temperature,
-        max_len=run_config["max_len"],
-        head_max_len=run_config["head_max_len"],
-        bf16=bf16,
-    )
+    mask = fallback_mask(reviews)
+    prob_pos = np.full(len(reviews), FALLBACK_PROB_POSITIVE, dtype=np.float64)
+    latencies = np.zeros(len(reviews), dtype=np.float64)
+    nonempty_idx = np.nonzero(~mask)[0]
+    if nonempty_idx.size:
+        p, ms = evaluate_rows(
+            agent,
+            [reviews[i] for i in nonempty_idx],
+            [labels[i] for i in nonempty_idx],
+            temperature,
+            max_len=run_config["max_len"],
+            head_max_len=run_config["head_max_len"],
+            bf16=bf16,
+        )
+        prob_pos[nonempty_idx] = p
+        latencies[nonempty_idx] = ms
     rows = [
         build_row(rid, rev, lab, p, ms)
         for rid, rev, lab, p, ms in zip(df["id"], reviews, labels, prob_pos, latencies)
@@ -154,7 +163,9 @@ def evaluate_split(
         "head_max_len": run_config["head_max_len"],
         "batch_size": 1,
         "precision": "bf16_autocast" if bf16 else "fp32",
-        "latency_scope": "编码+前向+温度概率，GPU 每条同步；模型加载单列",
+        "latency_scope": "编码+前向+温度概率，GPU 每条同步；模型加载单列；回退行 latency=0",
+        "empty_review_fallback_count": int(mask.sum()),
+        "empty_review_fallback": "prob_positive=0.5 → prediction=1, confidence=0.5（无文本证据，不送模型）",
         "load_seconds": round(load_seconds, 2),
         "device": str(agent.device),
         "python": platform.python_version(),

@@ -1,8 +1,9 @@
-"""评测入口：对已保存的 Pass1 决策头统一评测 validation / test。
+"""评测入口：对已保存的最终决策头统一评测指定划分。
 
 用法:
     uv run python scripts/evaluate_laya.py [--splits validation test] [--device cuda]
-默认完全离线（HF_HUB_OFFLINE=1），输出到 artifacts/runs/pass1/evaluation/。
+默认完全离线，只评测 validation，并输出到 artifacts/runs/repro/evaluation/，
+避免覆盖 artifacts/final/laya 的冻结评测或意外重跑 test。
 """
 
 from __future__ import annotations
@@ -20,10 +21,14 @@ ROOT = Path(__file__).resolve().parents[2]
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", default=str(ROOT / "artifacts" / "data"))
-    parser.add_argument("--run-dir", default=str(ROOT / "artifacts" / "runs" / "pass1"))
+    parser.add_argument("--run-dir", default=str(ROOT / "artifacts" / "final" / "laya"))
     parser.add_argument("--cache-dir", default=str(ROOT / "artifacts" / "hf_cache"))
-    parser.add_argument("--out", default=None, help="默认 <run-dir>/evaluation")
-    parser.add_argument("--splits", nargs="+", default=["validation", "test"])
+    parser.add_argument(
+        "--out",
+        default=str(ROOT / "artifacts" / "runs" / "repro" / "evaluation"),
+        help="默认 artifacts/runs/repro/evaluation，避免覆盖冻结产物",
+    )
+    parser.add_argument("--splits", nargs="+", default=["validation"])
     parser.add_argument("--device", default=None)
     parser.add_argument(
         "--bf16", action="store_true", help="用 CUDA autocast BF16 前向做对照"
@@ -45,7 +50,7 @@ def main() -> int:
     if not snap.exists():
         print(f"本地快照不存在: {snap}；离线模式无法下载", file=sys.stderr)
         return 2
-    out_dir = Path(args.out) if args.out else Path(args.run_dir) / "evaluation"
+    out_dir = Path(args.out)
 
     agent, run_config, temperature, load_seconds = predict_mod.load_run(
         snap, args.run_dir, device=args.device

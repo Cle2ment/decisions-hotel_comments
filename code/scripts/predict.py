@@ -2,7 +2,7 @@
 
 用法:
     uv run python scripts/predict.py --input in.csv --output out.csv
-默认 HF_HUB_OFFLINE=1，仅使用本地快照与 artifacts/runs/pass1 产物。
+默认 HF_HUB_OFFLINE=1，仅使用本地快照与 artifacts/final/laya 产物。
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--run-dir", default=str(ROOT / "artifacts" / "runs" / "pass1"))
+    parser.add_argument("--run-dir", default=str(ROOT / "artifacts" / "final" / "laya"))
     parser.add_argument("--cache-dir", default=str(ROOT / "artifacts" / "hf_cache"))
     parser.add_argument("--device", default=None)
     parser.add_argument(
