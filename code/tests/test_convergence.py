@@ -46,6 +46,7 @@ def test_cosine_schedule_matches_original_formula():
     lrs = []
     for _ in range(100):
         lrs.append(opt.param_groups[0]["lr"])
+        opt.step()
         sched.step()
     assert lrs[0] == pytest.approx(5e-4)
     assert lrs[-1] < lrs[0]  # 单调衰减
@@ -57,6 +58,7 @@ def test_constant_schedule_keeps_lr():
     cfg = TrainConfig(lr_schedule="constant")
     sched = build_scheduler(opt, cfg, total_updates=100)
     for _ in range(50):
+        opt.step()
         sched.step()
     assert opt.param_groups[0]["lr"] == pytest.approx(2e-4)
 
