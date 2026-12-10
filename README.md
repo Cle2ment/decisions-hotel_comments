@@ -69,19 +69,20 @@ uv run --locked ty check src tests
 
 ## 最终冻结结果
 
-最终模型为 `J_rotation6 + confidence_fallback`：训练时随机轮换选项顺序，推理时合并为一次 batch=2 前向并平均两种顺序的概率。当 Laya 置信度低于 0.9 时，由已冻结的 TF-IDF Logistic 决策头提供预测；其余样本使用 Laya。决策阈值保持默认 0.5，双顺序联合校准温度为 1.071359。所有选择只使用 validation；test 在冻结后运行一次。BF16 与 TF32 均未采用。
+最终模型为 `J_rotation6 + confidence_fallback + bagged isotonic`：训练时随机轮换选项顺序，推理时合并为一次 batch=2 前向并平均两种顺序的概率。当 Laya 置信度低于 0.9 时，由已冻结的 TF-IDF Logistic 决策头提供预测；其余样本使用 Laya。决策阈值保持默认 0.5，双顺序联合校准温度为 1.071359。另以分层 5 折 isotonic 校准器集成修正概率，折外 ECE 为 0.0146。所有选择只使用 validation；test 在冻结后运行一次。BF16 与 TF32 均未采用。
 
 `artifacts/final/laya/` 来自 `artifacts/runs/deep_optimization/fusion_candidate/`。原 E_extended 和未融合 J 分别保存在 `artifacts/final/laya_previous/` 与 `artifacts/final/laya_j/`。其他 seed 的结果仍有波动，最终按 validation Macro-F1 选择，未采用不稳定的阈值微调。
 
 | 模型 | 划分 | Accuracy | Macro-F1 | ECE15 | 平均单条耗时 |
 |---|---|---:|---:|---:|---:|
 | TF-IDF(1,3) + Logistic C=4 | validation | 0.9125 | 0.8965 | 0.0721 | 0.437 ms（CPU） |
-| Laya + confidence fallback | validation | 0.9228 | **0.9089** | 0.0277 | 19.1 ms（GPU） |
+| Laya + confidence fallback（校准前） | validation | 0.9228 | 0.9089 | 0.0277 | 19.1 ms（GPU） |
+| Laya + confidence fallback（校准折外验证） | validation OOF | 0.9202 | 0.9054 | 0.0146 | — |
 | TF-IDF(1,3) + Logistic C=4 | test | 0.9111 | 0.8943 | 0.0656 | 0.450 ms（CPU） |
-| Laya + confidence fallback | test | 0.9149 | **0.8988** | **0.0305** | 18.2 ms（GPU） |
+| Laya + confidence fallback + bagged isotonic | test | 0.9149 | **0.8988** | **0.0197** | 17.6 ms（GPU） |
 
-最终模型的 test Macro-F1 比优化基线高 0.0045，比未融合 J 高 0.0247，比旧 E_extended 高 0.0279；ECE 仍比基线低 0.0351，但高于未融合 J 的 0.0191。合并前向使平均耗时由 31.0 ms 降至 18.2 ms，降低约 41%。两种模型的硬件不同，耗时不作直接高低判断。
+最终模型的 test Macro-F1 比优化基线高 0.0045，比未融合 J 高 0.0247，比旧 E_extended 高 0.0279；ECE 比基线低 0.0459，但比未融合 J 高 0.0006。合并前向使平均耗时由 31.0 ms 降至 17.6 ms，降低约 43%。两种模型的硬件不同，耗时不作直接高低判断。
 
-最终产物位于 `artifacts/final/laya/`、`artifacts/final/baseline/`、`artifacts/final/analysis_validation/` 和 `artifacts/final/figures/`。当前代码已通过 285 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测复跑一致性检查。
+最终产物位于 `artifacts/final/laya/`、`artifacts/final/baseline/`、`artifacts/final/analysis_validation/` 和 `artifacts/final/figures/`。当前代码已通过 323 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测复跑一致性检查。
 
 离线预测输出为课题一提交格式（`id,pred_label,confidence,latency_ms` + `<output>.meta.json`）。同一输入与配置复跑时 `id/pred_label/confidence` 逐行一致；`latency_ms` 与 meta 中的耗时字段是真实测量（含首条 CUDA 预热），跨复跑不逐字节复现，也不以固定 SHA-256 作为验收口径。
