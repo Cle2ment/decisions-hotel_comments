@@ -1,0 +1,207 @@
+"""混合决策头：Laya 概率与 TF-IDF 基线概率的加权概率融合。
+
+run config 可选 ``fusion`` 字段（缺省 = 不融合，行为与既有口径逐位一致）::
+
+    "fusion": {
+        "method": "weighted_probability",
+        "laya_weight": 0.9,
+        "baseline_weight": 0.1,
+        "baseline_model": "artifacts/final/baseline/baseline_tfidf_logreg.joblib",
+        "temperature": 0.8258714443187212
+    }
+
+口径：
+- 逐条复用 ``baseline.predict_proba_positive`` 计算 baseline 正类概率
+  （不复制 TF-IDF 训练），与 Laya 校准概率按权重加权平均；
+- 可选 ``temperature``（有限正数）：对融合后的 ``[p, 1-p]`` 先取 log
+  （clip 到 1e-12）得到 log 概率，再调用 ``calibration.apply_temperature``
+  做最终校准（等价于 ``p^(1/T)`` 归一化）；缺省不改变融合概率；
+- ``baseline_model`` 相对路径基于仓库根解析，不硬编码本机绝对路径；
+- fusion 存在时推理耗时必须包含 baseline 概率计算（调用方在计时段内调用）。
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .baseline import load_model, predict_proba_positive
+from .calibration import apply_temperature
+
+#: 目前唯一支持的融合方法：正类概率加权平均。
+FUSION_METHOD_WEIGHTED_PROBABILITY = "weighted_probability"
+
+#: fusion 配置允许的键（其余键报错，防止拼写漂移静默生效）。
+FUSION_ALLOWED_KEYS = (
+    "method",
+    "laya_weight",
+    "baseline_weight",
+    "baseline_model",
+    "temperature",
+)
+
+#: 仓库根（code/src/hotel_sentiment/fusion.py 的上三级），相对 baseline 路径的基准。
+DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+#: 融合概率取 log 前的 clip 下界（apply_temperature 期望 logits，概率须先转 log 概率）。
+_LOG_PROB_EPS = 1e-12
+
+
+@dataclass(frozen=True)
+class FusionConfig:
+    """校验后的融合配置；``temperature=None`` 表示不做融合后校准。"""
+
+    method: str
+    laya_weight: float
+    baseline_weight: float
+    baseline_model: str  # 配置原样路径（metadata 记录用）
+    temperature: float | None = None
+
+
+@dataclass(frozen=True)
+class FusedBaseline:
+    """运行期融合决策头：校验后的配置 + 已加载的 sklearn Pipeline。"""
+
+    config: FusionConfig
+    pipeline: Any
+
+
+def _validate_weight(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"fusion.{name} 必须是 [0,1] 内的数值，得到 {value!r}")
+    w = float(value)
+    if not math.isfinite(w) or not (0.0 <= w <= 1.0):
+        raise ValueError(f"fusion.{name} 必须位于 [0,1]，得到 {value!r}")
+    return w
+
+
+def validate_fusion_config(run_config: dict) -> FusionConfig | None:
+    """从 run config 读取并校验 ``fusion`` 字段；缺省返回 None（不融合）。
+
+    非法结构、未知键、非法 method/权重/路径/温度直接报错，不静默忽略。
+    """
+    raw = run_config.get("fusion")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise TypeError(f"fusion 必须是对象，得到 {type(raw).__name__}")
+    unknown = set(raw) - set(FUSION_ALLOWED_KEYS)
+    if unknown:
+        raise ValueError(
+            f"fusion 含未知键 {sorted(unknown)}，只允许 {list(FUSION_ALLOWED_KEYS)}"
+        )
+    method = raw.get("method")
+    if method != FUSION_METHOD_WEIGHTED_PROBABILITY:
+        raise ValueError(
+            f"fusion.method 只支持 {FUSION_METHOD_WEIGHTED_PROBABILITY!r}，得到 {method!r}"
+        )
+    if "laya_weight" not in raw or "baseline_weight" not in raw:
+        raise ValueError("fusion 必须同时给出 laya_weight 与 baseline_weight")
+    laya_weight = _validate_weight(raw["laya_weight"], "laya_weight")
+    baseline_weight = _validate_weight(raw["baseline_weight"], "baseline_weight")
+    if laya_weight + baseline_weight <= 0.0:
+        raise ValueError("fusion.laya_weight 与 baseline_weight 之和必须大于 0")
+    baseline_model = raw.get("baseline_model")
+    if not isinstance(baseline_model, str) or not baseline_model.strip():
+        raise ValueError(
+            f"fusion.baseline_model 必须是非空路径字符串，得到 {baseline_model!r}"
+        )
+    temperature = raw.get("temperature")
+    if temperature is not None:
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+            raise TypeError(f"fusion.temperature 必须是有限正数，得到 {temperature!r}")
+        temperature = float(temperature)
+        if not math.isfinite(temperature) or temperature <= 0.0:
+            raise ValueError(f"fusion.temperature 必须为有限正数，得到 {temperature!r}")
+    return FusionConfig(
+        method=method,
+        laya_weight=laya_weight,
+        baseline_weight=baseline_weight,
+        baseline_model=baseline_model,
+        temperature=temperature,
+    )
+
+
+def resolve_baseline_path(
+    baseline_model: str, repo_root: str | Path | None = None
+) -> Path:
+    """把配置中的 baseline 路径解析为绝对路径；相对路径基于仓库根。"""
+    p = Path(baseline_model)
+    if not p.is_absolute():
+        p = Path(repo_root) if repo_root is not None else DEFAULT_REPO_ROOT
+        p = p / baseline_model
+    return p
+
+
+def load_fusion_baseline(
+    config: FusionConfig, repo_root: str | Path | None = None
+) -> Any:
+    """按配置加载已保存的 TF-IDF Logistic 基线（joblib）；文件缺失报错。"""
+    path = resolve_baseline_path(config.baseline_model, repo_root)
+    if not path.exists():
+        raise FileNotFoundError(f"fusion.baseline_model 不存在: {path}")
+    return load_model(path)
+
+
+def load_fused_baseline(
+    run_config: dict, repo_root: str | Path | None = None
+) -> FusedBaseline | None:
+    """一步完成校验 + 加载；无 fusion 配置时返回 None。"""
+    config = validate_fusion_config(run_config)
+    if config is None:
+        return None
+    return FusedBaseline(
+        config=config, pipeline=load_fusion_baseline(config, repo_root)
+    )
+
+
+def fusion_metadata(config: FusionConfig | None) -> dict[str, Any] | None:
+    """写入 metrics/summary 的 fusion 记录；无融合时为 None。"""
+    if config is None:
+        return None
+    return {
+        "method": config.method,
+        "laya_weight": config.laya_weight,
+        "baseline_weight": config.baseline_weight,
+        "baseline_model": config.baseline_model,
+        "temperature": config.temperature,
+    }
+
+
+def baseline_prob_positive(pipeline: Any, reviews: list[str]) -> np.ndarray:
+    """逐条 baseline 正类概率（复用 baseline 模块，不复制 TF-IDF 实现）。"""
+    return predict_proba_positive(pipeline, reviews)
+
+
+def fuse_probs(
+    probs_laya: np.ndarray, prob_baseline: np.ndarray, config: FusionConfig
+) -> np.ndarray:
+    """Laya (N,2) 概率与 baseline (N,) 正类概率按权重融合，返回 (N,2)。
+
+    融合正类概率 ``p = w_laya * p_laya + w_baseline * p_baseline``；
+    配置含 ``temperature`` 时先对 ``[p, 1-p]`` 取 log（clip 到 1e-12）
+    再套用 ``calibration.apply_temperature``（该函数期望 logits，直接传
+    概率会把分布错误地压向 0.5），否则原样返回加权结果。
+    """
+    p_laya = np.asarray(probs_laya, dtype=np.float64)
+    if p_laya.ndim != 2 or p_laya.shape[-1] != 2:
+        raise ValueError(f"probs_laya 形状应为 (N,2)，得到 {p_laya.shape}")
+    p_base = np.asarray(prob_baseline, dtype=np.float64).ravel()
+    if p_base.shape[0] != p_laya.shape[0]:
+        raise ValueError(
+            f"prob_baseline 长度 {p_base.shape[0]} 与 Laya 行数 {p_laya.shape[0]} 不一致"
+        )
+    if np.any((p_base < 0.0) | (p_base > 1.0)):
+        raise ValueError("prob_baseline 必须位于 [0, 1]")
+    fused_pos = config.laya_weight * p_laya[:, 0] + config.baseline_weight * p_base
+    pair = np.stack([fused_pos, 1.0 - fused_pos], axis=-1)
+    if config.temperature is not None:
+        # apply_temperature 期望 logits：概率先取 log（clip 防 -inf），
+        # softmax(log(p)/T) 即 p^(1/T) 归一化，T<1 时提高置信度。
+        log_pair = np.log(np.clip(pair, _LOG_PROB_EPS, None))
+        return apply_temperature(log_pair, config.temperature)
+    return pair

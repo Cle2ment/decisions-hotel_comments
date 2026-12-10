@@ -202,8 +202,8 @@ def test_default_option_order_forwards_current_once_per_review():
     assert agent2.model.calls == 2
 
 
-def test_average_option_order_forwards_each_order_once_and_averages():
-    """average：两个问题各前向一次，prob_positive 为两顺序算术平均。"""
+def test_average_option_order_merges_two_orders_into_one_batch2_forward():
+    """average + batch=1：current/reversed 合并为 batch=2 一次前向，概率为两顺序算术平均。"""
     agent = FakeAgent()
     reviews = ["房间不错", "太差了"]
     probs, preds, _mask, latencies = predict_with_fallback_timed(
@@ -214,13 +214,40 @@ def test_average_option_order_forwards_each_order_once_and_averages():
         MAX_LEN,
         option_order=OPTION_ORDER_AVERAGE_CURRENT_REVERSED,
     )
-    assert agent.model.calls == 4  # 每条评论 2 次（current + reversed）
-    assert agent.model.batch_sizes == [1, 1, 1, 1]
+    assert agent.model.calls == 2  # 每条评论 1 次合并前向（batch=2）
+    assert agent.model.batch_sizes == [2, 2]
     np.testing.assert_allclose(probs[:, 0], P_AVG, rtol=1e-9)
     np.testing.assert_allclose(probs[:, 1], 1.0 - P_AVG, rtol=1e-9)  # 行概率和为 1
     np.testing.assert_allclose(probs.sum(axis=-1), 1.0, rtol=1e-12)
     np.testing.assert_array_equal(preds, predict_labels(probs[:, 0]))
-    assert all(ms > 0 for ms in latencies)  # 耗时包含两次前向
+    assert all(ms > 0 for ms in latencies)  # 耗时包含两个顺序
+
+
+def test_average_merged_forward_matches_two_separate_forwards():
+    """合并前向（batch=1）与逐顺序两批前向（batch=2 路径）概率口径一致。"""
+    reviews = ["房间不错", "太差了", "卫生一般"]
+    agent_merged = FakeAgent()
+    probs_merged, _, _, _ = predict_with_fallback_timed(
+        agent_merged,
+        reviews,
+        TEMPERATURE,
+        HEAD_MAX_LEN,
+        MAX_LEN,
+        batch_size=1,
+        option_order=OPTION_ORDER_AVERAGE_CURRENT_REVERSED,
+    )
+    agent_two = FakeAgent()
+    probs_two, _, _, _ = predict_with_fallback_timed(
+        agent_two,
+        reviews,
+        TEMPERATURE,
+        HEAD_MAX_LEN,
+        MAX_LEN,
+        batch_size=2,  # 保持每个顺序一批（两批前向）
+        option_order=OPTION_ORDER_AVERAGE_CURRENT_REVERSED,
+    )
+    np.testing.assert_allclose(probs_merged, probs_two, rtol=1e-9)
+    np.testing.assert_allclose(probs_merged[:, 0], P_AVG, rtol=1e-9)
 
 
 def test_average_positive_column_follows_option_key():
@@ -303,7 +330,7 @@ def test_empty_and_mixed_fallback_with_threshold():
         option_order=OPTION_ORDER_AVERAGE_CURRENT_REVERSED,
     )
     assert mask.tolist() == [False, True, True, False]
-    assert agent.model.calls == 4  # 仅 2 条非空 × 2 顺序
+    assert agent.model.calls == 2  # 仅 2 条非空，各 1 次合并前向（batch=2）
     for i in (1, 2):
         assert probs[i].tolist() == [0.5, 0.5]
         assert latencies[i] == 0.0
@@ -359,7 +386,7 @@ def test_evaluate_rows_default_single_forward():
     assert all(ms > 0 for ms in latencies)
 
 
-def test_evaluate_rows_average_forwards_both_orders_and_averages():
+def test_evaluate_rows_average_merges_two_orders_into_one_batch2_forward():
     agent = FakeAgent()
     reviews = ["房间不错", "太差了"]
     probs, latencies = evaluate_rows(
@@ -371,7 +398,8 @@ def test_evaluate_rows_average_forwards_both_orders_and_averages():
         HEAD_MAX_LEN,
         option_order=OPTION_ORDER_AVERAGE_CURRENT_REVERSED,
     )
-    assert agent.model.calls == 4
+    assert agent.model.calls == 2  # 每条评论 1 次合并前向
+    assert agent.model.batch_sizes == [2, 2]
     np.testing.assert_allclose(probs, [P_AVG, P_AVG], rtol=1e-9)
     assert probs[0] == pytest.approx(0.5, abs=1e-9)  # positive 列按 key
     assert all(ms > 0 for ms in latencies)
@@ -440,7 +468,7 @@ def test_evaluate_split_reads_config_and_applies_threshold(tmp_path):
         tmp_path / "out",
         "validation",
     )
-    assert agent.model.calls == 4  # 2 条非空 × 2 顺序；空行不送模型
+    assert agent.model.calls == 2  # 2 条非空各 1 次合并前向；空行不送模型
     assert metrics["threshold"] == 0.75
     meta = metrics["metadata"]
     assert meta["inference_option_order"] == OPTION_ORDER_AVERAGE_CURRENT_REVERSED

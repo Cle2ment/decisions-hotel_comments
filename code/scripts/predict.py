@@ -42,6 +42,17 @@ def main() -> int:
     parser.add_argument(
         "--online", action="store_true", help="允许联网（默认完全离线）"
     )
+    parser.add_argument(
+        "--no-warmup",
+        dest="warmup",
+        action="store_false",
+        help="关闭预热（默认开启；预热时间计入 model_load_sec）",
+    )
+    parser.add_argument(
+        "--tf32",
+        action="store_true",
+        help="启用 TF32（默认 FP32 highest；run config allow_tf32=true 同效）",
+    )
     args = parser.parse_args()
 
     from hotel_sentiment import predict as predict_mod
@@ -66,6 +77,9 @@ def main() -> int:
         device=args.device,
         topic=args.topic,
         batch_size=args.batch_size,
+        warmup=args.warmup,
+        tf32=args.tf32,
+        repo_root=ROOT,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print("PREDICT OK")

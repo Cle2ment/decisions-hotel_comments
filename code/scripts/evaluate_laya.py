@@ -36,6 +36,17 @@ def main() -> int:
     parser.add_argument(
         "--online", action="store_true", help="允许联网（默认完全离线）"
     )
+    parser.add_argument(
+        "--no-warmup",
+        dest="warmup",
+        action="store_false",
+        help="关闭预热（默认开启；预热时间计入 load_seconds，不计入逐样本耗时）",
+    )
+    parser.add_argument(
+        "--tf32",
+        action="store_true",
+        help="启用 TF32（默认 FP32 highest；run config allow_tf32=true 同效）",
+    )
     args = parser.parse_args()
 
     from hotel_sentiment import predict as predict_mod
@@ -56,6 +67,11 @@ def main() -> int:
         snap, args.run_dir, device=args.device
     )
     run_config["run_dir"] = args.run_dir
+    if args.tf32 or predict_mod.resolve_allow_tf32(run_config):
+        predict_mod.enable_tf32()
+    if args.warmup:
+        # 预热计入 load_seconds，不计入任何逐样本耗时
+        load_seconds += predict_mod.warmup_agent(agent, run_config, temperature)
     print(
         f"loaded device={agent.device} load_seconds={load_seconds:.2f} T={temperature:.6f}"
     )
@@ -71,6 +87,7 @@ def main() -> int:
             out_dir,
             split,
             bf16=args.bf16,
+            repo_root=ROOT,
         )
         m = metrics
         print(

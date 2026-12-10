@@ -120,3 +120,136 @@ def test_predict_with_fallback_timed_rejects_bad_batch():
 
     with pytest.raises(ValueError, match="batch_size"):
         predict_with_fallback_timed(None, ["好"], 1.0, 192, 512, batch_size=3)
+
+
+# ---------------------------------------------------------------- 预热
+
+
+class _WarmupFakeTokenizer:
+    """字符 -> id 的确定性假 tokenizer（与 test_option_order_inference 同一形状）。"""
+
+    pad_token_id = 0
+    cls_token_id = 1
+    sep_token_id = 2
+    mask_token = "[MASK]"
+    mask_token_id = 4
+
+    def __call__(
+        self, text, add_special_tokens=True, truncation=False, max_length=None
+    ):
+        ids = [ord(c) % 200 + 10 for c in text]
+        if truncation and max_length is not None:
+            ids = ids[:max_length]
+        return {"input_ids": ids}
+
+
+class _WarmupFakeModel:
+    """假决策头：记录前向次数与批大小。"""
+
+    def __init__(self):
+        self.calls = 0
+        self.batch_sizes = []
+
+    def eval(self):
+        return self
+
+    def __call__(self, input_ids, *args, **kwargs):
+        import torch
+
+        self.calls += 1
+        self.batch_sizes.append(int(input_ids.shape[0]))
+        logits = torch.tensor([[3.0, -3.0]], dtype=torch.float32)
+        return logits.repeat(int(input_ids.shape[0]), 1), None
+
+
+class _WarmupFakeAgent:
+    """CPU 假 agent：接口与 laya Agent 对齐（model/tok/device）。"""
+
+    def __init__(self):
+        import torch
+
+        self.model = _WarmupFakeModel()
+        self.tok = _WarmupFakeTokenizer()
+        self.device = torch.device("cpu")
+
+
+def _warmup_config(**extra):
+    cfg = {"max_len": 512, "head_max_len": 192}
+    cfg.update(extra)
+    return cfg
+
+
+def test_warmup_agent_default_single_order_single_forward():
+    """空配置默认单顺序：预热只前向一次 batch=1，返回正秒数。"""
+    from hotel_sentiment.predict import warmup_agent
+
+    agent = _WarmupFakeAgent()
+    seconds = warmup_agent(agent, _warmup_config(), 1.0)
+    assert seconds > 0
+    assert agent.model.calls == 1
+    assert agent.model.batch_sizes == [1]
+
+
+def test_warmup_agent_dual_order_merged_batch2_forward():
+    """双顺序配置：预热把两个顺序合并为 batch=2 一次前向。"""
+    from hotel_sentiment.predict import warmup_agent
+
+    agent = _WarmupFakeAgent()
+    warmup_agent(
+        agent,
+        _warmup_config(inference_option_order="average_current_reversed"),
+        1.0,
+    )
+    assert agent.model.calls == 1
+    assert agent.model.batch_sizes == [2]
+
+
+def test_warmup_agent_uses_fixed_non_dataset_review():
+    """预热评论是固定常量，且非空（不会被回退逻辑跳过）。"""
+    from hotel_sentiment.predict import WARMUP_REVIEW, is_empty_review
+
+    assert isinstance(WARMUP_REVIEW, str)
+    assert not is_empty_review(WARMUP_REVIEW)
+
+
+def test_warmup_agent_rejects_invalid_option_order():
+    from hotel_sentiment.predict import warmup_agent
+
+    with pytest.raises(ValueError, match="inference_option_order"):
+        warmup_agent(
+            _WarmupFakeAgent(), _warmup_config(inference_option_order="reversed"), 1.0
+        )
+
+
+# ---------------------------------------------------------------- TF32
+
+
+def test_resolve_allow_tf32_default_off_and_validation():
+    from hotel_sentiment.predict import resolve_allow_tf32
+
+    assert resolve_allow_tf32({}) is False  # 默认 FP32 highest，不启用 TF32
+    assert resolve_allow_tf32({"allow_tf32": True}) is True
+    assert resolve_allow_tf32({"allow_tf32": False}) is False
+    for bad in ("yes", 1, 0, None):
+        with pytest.raises(TypeError, match="allow_tf32"):
+            resolve_allow_tf32({"allow_tf32": bad})
+
+
+def test_enable_tf32_sets_flags_explicitly():
+    """enable_tf32 只在显式调用时生效；测试后恢复全局状态。"""
+    import torch
+
+    from hotel_sentiment.predict import enable_tf32
+
+    old_precision = torch.get_float32_matmul_precision()
+    old_matmul = torch.backends.cuda.matmul.allow_tf32
+    old_cudnn = torch.backends.cudnn.allow_tf32
+    try:
+        enable_tf32()
+        assert torch.get_float32_matmul_precision() == "high"
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cudnn.allow_tf32 is True
+    finally:
+        torch.set_float32_matmul_precision(old_precision)
+        torch.backends.cuda.matmul.allow_tf32 = old_matmul
+        torch.backends.cudnn.allow_tf32 = old_cudnn

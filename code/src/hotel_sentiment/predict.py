@@ -20,7 +20,19 @@ pred_label 取数据标签约定：1=正向，0=负向；confidence 为温度校
 - ``average_current_reversed``：每条非空评论分别用 current 与
   current_reversed 问题各前向一次，同一温度各自 softmax，两顺序概率
   算术平均后再按阈值判定；耗时包含两次前向，meta 如实记录。
+  batch=1 时两个顺序的 item 合并为 batch=2 一次前向（逐条耗时口径不变，
+  概率与两次独立前向一致，允许浮点微差）；batch=2 时保持每个顺序一批，
+  遵守批大小 ≤2。
 可选 ``decision_threshold``（默认 0.5）为预测/评测共用的判定阈值。
+
+其他可选能力（默认全部关闭，行为与既有口径逐位一致）：
+- 预热：``warmup_agent`` 用固定的非测试短评论按当前推理模式前向一次，
+  预热时间计入 meta 的 model_load_sec，不计入任何逐样本 latency；
+- 混合决策头：run config 的 ``fusion`` 字段（见 ``fusion`` 模块）把 Laya
+  概率与 TF-IDF 基线概率加权融合（可选融合后温度校准），fusion 存在时
+  逐样本耗时包含 Laya 前向与 baseline 概率计算；
+- TF32：run config ``allow_tf32=true`` 或 CLI ``--tf32`` 才启用
+  （matmul precision high + cuda/cudnn allow_tf32），默认 FP32 highest 不变。
 """
 
 from __future__ import annotations
@@ -37,8 +49,15 @@ import pandas as pd
 import torch
 
 from .calibration import apply_temperature, load_temperature
+from .fusion import (
+    FusedBaseline,
+    baseline_prob_positive,
+    fuse_probs,
+    fusion_metadata,
+    load_fused_baseline,
+)
 from .metrics import predict_labels
-from .modeling import load_agent, load_head
+from .modeling import DEFAULT_HEAD_MAX_LEN, MAX_LEN, load_agent, load_head
 from .prompting import (
     QUESTION_CURRENT,
     QUESTION_CURRENT_REVERSED,
@@ -67,6 +86,9 @@ OPTION_ORDER_CHOICES = (
 
 #: 预测/评测共用的默认判定阈值（与 metrics.DEFAULT_THRESHOLD 一致）。
 DEFAULT_DECISION_THRESHOLD = 0.5
+
+#: 预热用的固定短评论：通用措辞，不属于任何数据集划分，不进入指标与逐样本计时。
+WARMUP_REVIEW = "房间干净整洁，前台服务热情，早餐也不错，下次还会考虑入住。"
 
 
 def enable_offline() -> None:
@@ -158,6 +180,61 @@ def resolve_inference_options(run_config: dict) -> tuple[str, float]:
     return option_order, threshold
 
 
+def resolve_allow_tf32(run_config: dict) -> bool:
+    """从 run config 读取 ``allow_tf32``（默认 False）；非 bool 直接报错。"""
+    value = run_config.get("allow_tf32", False)
+    if not isinstance(value, bool):
+        raise TypeError(f"allow_tf32 必须是 bool，得到 {value!r}")
+    return value
+
+
+def enable_tf32() -> None:
+    """启用 TF32：matmul precision high + cuda/cudnn allow_tf32。
+
+    仅在 run config ``allow_tf32=true`` 或 CLI ``--tf32`` 时由调用方显式
+    触发；默认不做任何全局设置，保持 FP32 highest。
+    """
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+
+def warmup_agent(agent, run_config: dict, temperature: float) -> float:
+    """用固定的非测试短评论按当前推理模式前向一次，返回预热秒数。
+
+    推理模式由 run config 的 ``inference_option_order`` 决定（缺省 current
+    单次前向；average_current_reversed 合并 batch=2 一次前向）。预热时间
+    由调用方计入 model_load_sec，不计入任何逐样本 latency。
+    """
+    option_order, _ = resolve_inference_options(run_config)
+    max_len = int(run_config.get("max_len", MAX_LEN))
+    head_max_len = int(run_config.get("head_max_len", DEFAULT_HEAD_MAX_LEN))
+    is_cuda = getattr(agent.device, "type", None) == "cuda"
+    t0 = time.perf_counter()
+    if option_order == OPTION_ORDER_AVERAGE_CURRENT_REVERSED:
+        _forward_average_option_order_probs(
+            agent, [WARMUP_REVIEW], temperature, max_len, head_max_len, batch_size=1
+        )
+    else:
+        items, skipped = build_items(
+            agent.tok, [WARMUP_REVIEW], [1], max_len, head_max_len
+        )
+        if len(items) != 1:
+            raise ValueError(f"预热评论无法编码（{skipped}）")
+        compute_logits(
+            agent.model,
+            agent.tok,
+            items,
+            agent.device,
+            max_len,
+            head_max_len,
+            batch_size=1,
+        )
+    if is_cuda:
+        torch.cuda.synchronize()
+    return time.perf_counter() - t0
+
+
 def average_option_order_probs(
     probs_current: np.ndarray, probs_reversed: np.ndarray
 ) -> np.ndarray:
@@ -199,10 +276,14 @@ def _forward_average_option_order_probs(
 
     同一温度对两个问题各自 softmax，返回 (N,2) [pos, neg] 概率的算术平均
     （见 ``average_option_order_probs``）。item 构建复用
-    ``prompting.build_question_items``（target 按选项 key 映射，不影响前向）；
-    调用方计时必须包含两次前向。
+    ``prompting.build_question_items``（target 按选项 key 映射，不影响前向）。
+
+    batch_size=1 时把每条评论的 current/reversed 两个 item 合并成 batch=2
+    一次前向（每条评论一次前向，概率与两次独立前向一致，允许浮点微差）；
+    batch_size=2 时保持每个顺序一批（两批前向），遵守批大小 ≤2。
+    调用方计时必须包含全部前向。
     """
-    probs_by_order: list[np.ndarray] = []
+    items_by_order: list[list[dict]] = []
     for question in (QUESTION_CURRENT, QUESTION_CURRENT_REVERSED):
         items, _valid, skipped = build_question_items(
             agent.tok,
@@ -217,16 +298,42 @@ def _forward_average_option_order_probs(
                 f"有评论无法编码（{skipped}），输入 {len(reviews)} 条仅 "
                 f"{len(items)} 条可用"
             )
+        items_by_order.append(items)
+    if batch_size == 1:
+        # 合并前向：按 [cur_0, rev_0, cur_1, rev_1, ...] 交错，batch=2 切块
+        # 使每块恰好是一条评论的两个顺序，一次前向完成。
+        merged = [
+            item for pair in zip(items_by_order[0], items_by_order[1]) for item in pair
+        ]
         logits = compute_logits(
             agent.model,
             agent.tok,
-            items,
+            merged,
             agent.device,
             max_len,
             head_max_len,
-            batch_size=batch_size,
+            batch_size=2,
         )
-        probs_by_order.append(_probs_pos_neg(logits, temperature, question))
+        logits_by_order = [logits[0::2], logits[1::2]]
+    else:
+        logits_by_order = [
+            compute_logits(
+                agent.model,
+                agent.tok,
+                items,
+                agent.device,
+                max_len,
+                head_max_len,
+                batch_size=batch_size,
+            )
+            for items in items_by_order
+        ]
+    probs_by_order = [
+        _probs_pos_neg(logits, temperature, question)
+        for logits, question in zip(
+            logits_by_order, (QUESTION_CURRENT, QUESTION_CURRENT_REVERSED)
+        )
+    ]
     return average_option_order_probs(probs_by_order[0], probs_by_order[1])
 
 
@@ -320,6 +427,7 @@ def predict_with_fallback_timed(
     batch_size: int = 1,
     option_order: str = OPTION_ORDER_CURRENT,
     decision_threshold: float = DEFAULT_DECISION_THRESHOLD,
+    fusion: FusedBaseline | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """带逐行耗时的预测：返回 ((N,2) 概率, prediction, fallback_mask, latency_ms)。
 
@@ -329,8 +437,12 @@ def predict_with_fallback_timed(
       记录同一个“所属批次总耗时”；不与 batch=1 的逐条口径混用比较。
     - option_order="average_current_reversed"：每条评论 current 与
       current_reversed 各前向一次（同一温度各自 softmax 后概率算术平均），
-      计时段包含两次前向，其余口径不变。
-    空/纯空白行走确定性回退（prob 0.5/0.5），latency=0，不调用模型。
+      计时段包含两次前向，其余口径不变；batch=1 时两个顺序合并为
+      batch=2 一次前向，batch=2 时保持每个顺序一批（批大小 ≤2）。
+    - fusion 存在时：批内 baseline 概率计算在计时段内（耗时包含
+      Laya 与 baseline）；空行回退的 Laya 0.5 与 baseline 概率按同一
+      权重融合（不计时，latency 仍为 0）；无 fusion 时回退恒为 0.5。
+    空/纯空白行走确定性回退，latency=0，不调用模型。
     prediction 按 decision_threshold 统一判定（默认 0.5，与既有行为一致）。
     """
     if batch_size not in (1, 2):
@@ -368,11 +480,25 @@ def predict_with_fallback_timed(
                 batch_size=batch_size,
             )
             batch_probs = apply_temperature(logits, temperature)
+        if fusion is not None:
+            batch_probs = fuse_probs(
+                batch_probs,
+                baseline_prob_positive(fusion.pipeline, chunk),
+                fusion.config,
+            )
         if is_cuda:
             torch.cuda.synchronize()
         elapsed_ms = (time.perf_counter() - t0) * 1000
         probs[idx] = batch_probs
         latencies[idx] = elapsed_ms  # batch=1 即逐条耗时；batch=2 为批次口径
+    if fusion is not None and mask.any():
+        # 空行回退：Laya 0.5 与 baseline 概率按同一权重融合（确定性，不计时）
+        fallback_reviews = [r for r, m in zip(reviews, mask) if m]
+        probs[mask] = fuse_probs(
+            np.full((int(mask.sum()), 2), FALLBACK_PROB_POSITIVE, dtype=np.float64),
+            baseline_prob_positive(fusion.pipeline, fallback_reviews),
+            fusion.config,
+        )
     preds = predict_labels(probs[:, 0], threshold)
     return probs, preds, mask, latencies
 
@@ -385,14 +511,22 @@ def predict_csv(
     device: str | None = None,
     topic: int = 1,
     batch_size: int = 1,
+    warmup: bool = True,
+    tf32: bool = False,
+    repo_root: str | Path | None = None,
 ) -> dict:
     """完整离线预测流程：写提交格式 CSV + ``<output>.meta.json``，返回运行摘要。
 
     输出固定列 ``id,pred_label,confidence,latency_ms``；行序与输入 id 一致。
     id/pred_label/confidence 跨复跑一致；latency_ms 与 meta 耗时为真实测量。
-    推理配置（``inference_option_order`` / ``decision_threshold``）从已保存的
-    run config 读取（缺省 current / 0.5，行为与既有单次前向逐位一致），
-    不要求 CLI 传入任何额外必填参数。
+    推理配置（``inference_option_order`` / ``decision_threshold`` / ``fusion``
+    / ``allow_tf32``）从已保存的 run config 读取（缺省 current / 0.5 /
+    不融合 / 不启用 TF32，行为与既有单次前向逐位一致），不要求 CLI 传入
+    任何额外必填参数。
+
+    warmup=True（默认）时模型加载后先按当前推理模式预热一次，预热与
+    baseline 加载时间一并计入 meta 的 model_load_sec；tf32=True 或 run
+    config ``allow_tf32=true`` 时启用 TF32（默认 FP32 highest 不变）。
     """
     from .submission_io import build_meta, write_meta, write_submission
 
@@ -403,6 +537,14 @@ def predict_csv(
 
     agent, run_config, temperature, load_seconds = load_run(model_dir, run_dir, device)
     option_order, decision_threshold = resolve_inference_options(run_config)
+    if tf32 or resolve_allow_tf32(run_config):
+        enable_tf32()
+
+    # baseline 加载与预热均计入 model_load_sec，不进入逐样本计时
+    t_prepare = time.perf_counter()
+    fusion = load_fused_baseline(run_config, repo_root)
+    warmup_seconds = warmup_agent(agent, run_config, temperature) if warmup else 0.0
+    load_seconds += time.perf_counter() - t_prepare
 
     df = read_prediction_input(input_csv)
     reviews = df["review"].tolist()
@@ -417,6 +559,7 @@ def predict_csv(
         batch_size=batch_size,
         option_order=option_order,
         decision_threshold=decision_threshold,
+        fusion=fusion,
     )
     if agent.device.type == "cuda":
         torch.cuda.synchronize()
@@ -452,6 +595,11 @@ def predict_csv(
             "各前向一次（同一温度各自 softmax 后概率算术平均），耗时包含两次前向；"
             + latency_scope
         )
+    if fusion is not None:
+        latency_scope = (
+            "fusion：耗时包含 Laya 前向与 baseline 概率计算；"
+            "空行回退按同一权重融合（latency=0）；"
+        ) + latency_scope
     return {
         "rows": len(out),
         "output": str(out_path),
@@ -461,5 +609,9 @@ def predict_csv(
         "inference_option_order": option_order,
         "decision_threshold": decision_threshold,
         "empty_review_fallback_count": int(mask.sum()),
+        "fusion": fusion_metadata(fusion.config if fusion is not None else None),
+        "warmup": warmup,
+        "warmup_sec": round(warmup_seconds, 4),
+        "allow_tf32": tf32 or resolve_allow_tf32(run_config),
         "latency_scope": latency_scope,
     }
