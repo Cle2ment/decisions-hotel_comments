@@ -8,14 +8,14 @@ from typing import Any
 import numpy as np
 import pytest
 
-from hotel_sentiment.prompting import (
+from prompting import (
     LABEL_TO_ANSWER,
     QUESTION_CURRENT,
     QUESTION_CURRENT_REVERSED,
     option_keys,
     target_for_label,
 )
-from hotel_sentiment.train import TrainConfig, rotation_order
+from train import TrainConfig, rotation_order
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -89,7 +89,7 @@ def test_calibrate_dual_order_reproduces_j_values():
     """calibrate_dual_order（source_temperature=1.0 口径）复现独立分析值。"""
     import pandas as pd
 
-    from hotel_sentiment.train import calibrate_dual_order
+    from train import calibrate_dual_order
 
     df = pd.read_csv(J_CSV, keep_default_na=False)
     pp_cur = raw_prob_from_saved(df["prob_positive_current"].to_numpy(), J_T0)
@@ -104,7 +104,7 @@ def test_calibrate_dual_order_reproduces_j_values():
 
 def test_calibrate_dual_order_degenerate_constant_probs():
     """常量 0.5 输入：目标平坦，T 落在界内且不崩溃，预测恒为 1。"""
-    from hotel_sentiment.train import calibrate_dual_order
+    from train import calibrate_dual_order
 
     pp = np.full(10, 0.5)
     dual = calibrate_dual_order(pp, pp, np.array([1, 0] * 5))
@@ -123,8 +123,8 @@ def test_train_head_branches_produce_expected_config(tmp_path):
     from laya.common import DecisionModel
     from transformers import ModernBertConfig, ModernBertModel
 
-    from hotel_sentiment.modeling import snapshot_dir
-    from hotel_sentiment.train import load_split_csv, train_head
+    from modeling import snapshot_dir
+    from train import load_split_csv, train_head
 
     snap = snapshot_dir(ROOT / "artifacts" / "hf_cache")
     if not snap.is_dir():

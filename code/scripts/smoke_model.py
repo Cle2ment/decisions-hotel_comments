@@ -29,7 +29,7 @@ def main() -> int:
     import laya
     import torch
 
-    from hotel_sentiment.modeling import (
+    from modeling import (
         MAX_LEN,
         REVISION,
         download_checkpoint,
@@ -39,7 +39,7 @@ def main() -> int:
         snapshot_dir,
         verify_encoder_frozen,
     )
-    from hotel_sentiment.predict import predict_reviews
+    from predict import predict_reviews
 
     print(f"python    {platform.python_version()} ({sys.executable})")
     print(

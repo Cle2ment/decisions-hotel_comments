@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from hotel_sentiment.analysis import (
+from analysis import (
     FAILURE_COLUMNS,
     REQUIRED_COLUMNS,
     assign_slice,
@@ -19,7 +19,7 @@ from hotel_sentiment.analysis import (
     summarize_slice,
     write_outputs,
 )
-from hotel_sentiment.metrics import compute_metrics
+from metrics import compute_metrics
 
 # --- 规则标记：真实中文例句 --------------------------------------------------------
 
@@ -99,7 +99,7 @@ def test_assign_slice(text, expected):
 
 
 def test_mask_negation_exclusions():
-    from hotel_sentiment.analysis import mask_negation_exclusions
+    from analysis import mask_negation_exclusions
 
     masked = mask_negation_exclusions("服务不错，但是性价比不高")
     assert "不错" not in masked
@@ -210,7 +210,7 @@ def test_summarize_all_slices_counts_and_metrics():
 
 
 def load_predictions_from_rows(dict_rows):
-    from hotel_sentiment.analysis import PredictionRow
+    from analysis import PredictionRow
 
     return [
         PredictionRow(

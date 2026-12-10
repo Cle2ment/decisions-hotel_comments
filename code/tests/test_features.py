@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from hotel_sentiment.features import (
+from features import (
     extract_features,
     load_feature_cache,
     masked_mean_pool,

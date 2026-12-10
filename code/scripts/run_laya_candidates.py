@@ -61,7 +61,7 @@ def load_matrix(path: str | Path) -> dict:
 
 
 def candidate_train_config(matrix: dict, candidate: dict):
-    from hotel_sentiment.train import TrainConfig
+    from train import TrainConfig
 
     merged = {**matrix["base"], **{k: v for k, v in candidate.items() if k != "name"}}
     config = TrainConfig(**merged)
@@ -106,8 +106,8 @@ def main() -> int:
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
-    from hotel_sentiment.modeling import load_agent, snapshot_dir
-    from hotel_sentiment.train import load_split_csv, train_head
+    from modeling import load_agent, snapshot_dir
+    from train import load_split_csv, train_head
 
     matrix = load_matrix(args.config)
     out_root = Path(args.out_root)

@@ -12,7 +12,7 @@
         --submissions my_team=out.csv --out report.json
 
 --submissions 接受一个或多个 ``name=path``；单提交即可。
-指标一律来自 hotel_sentiment.metrics，本脚本不复制公式。
+指标一律来自 metrics，本脚本不复制公式。
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def main() -> int:
     parser.add_argument("--out", default=None, help="可选：把结果 JSON 写到该文件")
     args = parser.parse_args()
 
-    from hotel_sentiment import submission_io
+    import submission_io
 
     try:
         submissions = parse_submissions(args.submissions)

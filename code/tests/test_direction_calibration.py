@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from hotel_sentiment.calibration import (
+from calibration import (
     DirectionPreservingCalibrator,
     apply_isotonic,
     direction_oof_probs,
@@ -87,7 +87,7 @@ def test_threshold_boundary_pred_at_threshold_is_positive():
 
 def test_direction_calibration_reduces_ece_on_miscalibrated_data():
     """全部判对但置信度错校准：校准置信度抬到 1，ECE 严格下降、零翻转。"""
-    from hotel_sentiment.metrics import expected_calibration_error
+    from metrics import expected_calibration_error
 
     probs = np.array([0.75] * 10 + [0.45] * 10)
     labels = np.array([1] * 10 + [0] * 10)
@@ -276,7 +276,7 @@ def test_fit_script_writes_model_metrics_and_config(tmp_path):
     assert metrics["oof_calibrated"]["ece"] <= metrics["oof_raw"]["ece"] + 1e-9
 
     # 与库函数逐折复算一致（同一输入 CSV 的 probs/labels）
-    from hotel_sentiment.metrics import compute_metrics
+    from metrics import compute_metrics
 
     probs, labels = sample_data(n_per_class=10, with_errors=False)
     ref_oof = direction_oof_probs(probs, labels, n_splits=4, seed=42)

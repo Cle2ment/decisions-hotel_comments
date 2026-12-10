@@ -1,6 +1,6 @@
 """统一评测：已保存决策头 + 温度，对划分 CSV 逐条 batch=1 推理并计算指标。
 
-指标一律调用 core 的 ``hotel_sentiment.metrics.compute_metrics``
+指标一律调用 core 的 ``metrics.compute_metrics``
 （Accuracy / Macro-F1 / 两类召回率 / 15 等宽箱 ECE / 耗时汇总），
 本模块不复制任何指标实现。
 
@@ -31,17 +31,17 @@ import torch
 from laya.common import collate_items
 from laya.train import encode_item, encode_state, make_item, to_internal
 
-from .calibration import apply_temperature
-from .fusion import (
+from calibration import apply_temperature
+from fusion import (
     FusedBaseline,
     baseline_prob_positive,
     fuse_probs,
     fusion_metadata,
     load_fused_baseline,
 )
-from .metrics import DEFAULT_THRESHOLD, compute_metrics, predict_labels
-from .modeling import SENTIMENT_QUESTION
-from .predict import (
+from metrics import DEFAULT_THRESHOLD, compute_metrics, predict_labels
+from modeling import SENTIMENT_QUESTION
+from predict import (
     DEFAULT_DECISION_THRESHOLD,
     FALLBACK_PROB_POSITIVE,
     OPTION_ORDER_AVERAGE_CURRENT_REVERSED,
@@ -52,7 +52,7 @@ from .predict import (
     validate_decision_threshold,
     validate_option_order,
 )
-from .prompting import QUESTION_CURRENT_REVERSED, positive_column, target_for_label
+from prompting import QUESTION_CURRENT_REVERSED, positive_column, target_for_label
 
 ROW_COLUMNS = [
     "id",

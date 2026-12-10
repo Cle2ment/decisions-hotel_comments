@@ -6,9 +6,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from hotel_sentiment.evaluate import build_row
-from hotel_sentiment.metrics import predict_labels
-from hotel_sentiment.predict import (
+from evaluate import build_row
+from metrics import predict_labels
+from predict import (
     FALLBACK_PROB_POSITIVE,
     fallback_mask,
     is_empty_review,
@@ -107,7 +107,7 @@ def test_read_input_accepts_utf8_bom(tmp_path):
 
 def test_predict_csv_rejects_bad_topic_and_batch_before_model_load(tmp_path):
     """topic/batch_size 校验发生在模型加载之前，非法值直接报错。"""
-    from hotel_sentiment.predict import predict_csv
+    from predict import predict_csv
 
     with pytest.raises(ValueError, match="topic"):
         predict_csv("m", "r", "i.csv", "o.csv", topic=2)
@@ -116,7 +116,7 @@ def test_predict_csv_rejects_bad_topic_and_batch_before_model_load(tmp_path):
 
 
 def test_predict_with_fallback_timed_rejects_bad_batch():
-    from hotel_sentiment.predict import predict_with_fallback_timed
+    from predict import predict_with_fallback_timed
 
     with pytest.raises(ValueError, match="batch_size"):
         predict_with_fallback_timed(None, ["好"], 1.0, 192, 512, batch_size=3)
@@ -181,7 +181,7 @@ def _warmup_config(**extra):
 
 def test_warmup_agent_default_single_order_single_forward():
     """空配置默认单顺序：预热只前向一次 batch=1，返回正秒数。"""
-    from hotel_sentiment.predict import warmup_agent
+    from predict import warmup_agent
 
     agent = _WarmupFakeAgent()
     seconds = warmup_agent(agent, _warmup_config(), 1.0)
@@ -192,7 +192,7 @@ def test_warmup_agent_default_single_order_single_forward():
 
 def test_warmup_agent_dual_order_merged_batch2_forward():
     """双顺序配置：预热把两个顺序合并为 batch=2 一次前向。"""
-    from hotel_sentiment.predict import warmup_agent
+    from predict import warmup_agent
 
     agent = _WarmupFakeAgent()
     warmup_agent(
@@ -206,14 +206,14 @@ def test_warmup_agent_dual_order_merged_batch2_forward():
 
 def test_warmup_agent_uses_fixed_non_dataset_review():
     """预热评论是固定常量，且非空（不会被回退逻辑跳过）。"""
-    from hotel_sentiment.predict import WARMUP_REVIEW, is_empty_review
+    from predict import WARMUP_REVIEW, is_empty_review
 
     assert isinstance(WARMUP_REVIEW, str)
     assert not is_empty_review(WARMUP_REVIEW)
 
 
 def test_warmup_agent_rejects_invalid_option_order():
-    from hotel_sentiment.predict import warmup_agent
+    from predict import warmup_agent
 
     with pytest.raises(ValueError, match="inference_option_order"):
         warmup_agent(
@@ -225,7 +225,7 @@ def test_warmup_agent_rejects_invalid_option_order():
 
 
 def test_resolve_allow_tf32_default_off_and_validation():
-    from hotel_sentiment.predict import resolve_allow_tf32
+    from predict import resolve_allow_tf32
 
     assert resolve_allow_tf32({}) is False  # 默认 FP32 highest，不启用 TF32
     assert resolve_allow_tf32({"allow_tf32": True}) is True
@@ -239,7 +239,7 @@ def test_enable_tf32_sets_flags_explicitly():
     """enable_tf32 只在显式调用时生效；测试后恢复全局状态。"""
     import torch
 
-    from hotel_sentiment.predict import enable_tf32
+    from predict import enable_tf32
 
     old_precision = torch.get_float32_matmul_precision()
     old_matmul = torch.backends.cuda.matmul.allow_tf32
@@ -282,8 +282,8 @@ class _CountingCalibrator:
 
 def test_predict_timed_calibration_runs_per_row_and_on_fallback():
     """predict 路径：batch=1 时每条各校准一次（计时段内），空回退同样校准。"""
-    from hotel_sentiment.fusion import FusedBaseline, FusionConfig
-    from hotel_sentiment.predict import predict_with_fallback_timed
+    from fusion import FusedBaseline, FusionConfig
+    from predict import predict_with_fallback_timed
 
     calibrator = _CountingCalibrator()
     fusion = FusedBaseline(
@@ -318,7 +318,7 @@ def test_predict_timed_calibration_runs_per_row_and_on_fallback():
 
 def test_predict_timed_default_without_fusion_unchanged():
     """默认（无 fusion/校准器）：概率与回退口径与既有行为逐位一致。"""
-    from hotel_sentiment.predict import predict_with_fallback_timed
+    from predict import predict_with_fallback_timed
 
     agent = _WarmupFakeAgent()
     probs, preds, mask, _ = predict_with_fallback_timed(

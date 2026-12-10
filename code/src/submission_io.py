@@ -6,7 +6,7 @@
 - 同目录 ``<output>.meta.json``，键固定为
   ``topic,num_samples,batch_size,device,model_load_sec,inference_sec,avg_inference_ms``。
 
-指标一律调用 ``hotel_sentiment.metrics`` 的实现，本模块不复制任何公式。
+指标一律调用 ``metrics`` 的实现，本模块不复制任何公式。
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .metrics import accuracy, compute_metrics
-from .predict import read_prediction_input
+from metrics import accuracy, compute_metrics
+from predict import read_prediction_input
 
 #: 提交输出固定列（顺序固定）
 SUBMISSION_COLUMNS = ["id", "pred_label", "confidence", "latency_ms"]
@@ -226,7 +226,7 @@ def score_submission(
 
     答案 CSV 需含 ``id,label``，分层需 ``category``/``difficulty`` 列；
     指标（Accuracy / Macro-F1 / 两类召回率 / 15 箱 ECE）一律来自
-    ``hotel_sentiment.metrics.compute_metrics``。
+    ``metrics.compute_metrics``。
     """
     ans = pd.read_csv(answer_csv, encoding=CSV_ENCODING, keep_default_na=False)
     required = {"id", "label"}

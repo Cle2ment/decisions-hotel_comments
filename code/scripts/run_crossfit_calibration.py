@@ -193,8 +193,8 @@ def fit_fold_baseline(
     （其 validation 为 in-sample 存档口径），此时重叠写入 meta 而不报错。
     拟合结果保存到 out_path（fold_i/baseline.joblib）。
     """
-    from hotel_sentiment.baseline import load_model, save_model
-    from hotel_sentiment.baseline import train as train_baseline
+    from baseline import load_model, save_model
+    from baseline import train as train_baseline
 
     if out_path.is_file() and not force:
         return load_model(out_path)
@@ -239,7 +239,7 @@ def fuse_fold_predictions(head_dir: Path, fold_dir: Path) -> pd.DataFrame:
     D 配置一致 ngram(1,3)/C=4/seed42），绝不复用原 train 训练的 baseline——
     折 validation 88.88% 来自原 train，复用会造成标签泄漏。
     """
-    from hotel_sentiment.fusion import (
+    from fusion import (
         FUSION_METHOD_CONFIDENCE_FALLBACK,
         FusionConfig,
         baseline_prob_positive,
@@ -402,7 +402,7 @@ def main() -> int:
     # 4) OOF 合并 + 校准前指标 + isotonic
     oof_path = ensure_no_test(out_root / "oof_predictions.csv")
     oof = merge_oof(fold_frames, oof_path)
-    from hotel_sentiment.metrics import compute_metrics
+    from metrics import compute_metrics
 
     oof_raw = compute_metrics(
         oof["label"].astype(int).tolist(), oof["prob_positive"].to_numpy()
@@ -435,7 +435,7 @@ def main() -> int:
     }
 
     # 泄漏核验 + 分量指标：baseline 为折内拟合，fit 范围与折 validation 零重叠
-    from hotel_sentiment.metrics import compute_metrics as _cm
+    from metrics import compute_metrics as _cm
 
     fit_checks = []
     for fold in folds:
@@ -527,8 +527,8 @@ def main() -> int:
             raise RuntimeError("final head 评测 id 与 validation.csv 顺序不一致")
         po = po.merge(val_reviews[["id", "review"]], on="id", how="left")
         p_avg = po["prob_positive_avg"].to_numpy(np.float64)
-        from hotel_sentiment.calibration import apply_isotonic, load_isotonic
-        from hotel_sentiment.fusion import (
+        from calibration import apply_isotonic, load_isotonic
+        from fusion import (
             FUSION_METHOD_CONFIDENCE_FALLBACK,
             FusionConfig,
             baseline_prob_positive,

@@ -17,7 +17,7 @@ except ModuleNotFoundError:
     HAS_SKLEARN = False
 
 if HAS_SKLEARN:
-    from hotel_sentiment.baseline import (
+    from baseline import (
         build_pipeline,
         load_model,
         predict_proba_positive,
@@ -137,7 +137,7 @@ def test_tune_baseline_candidates_fixed():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert list(mod.CANDIDATES) == ["A", "B", "C", "D", "E", "F"]
-    from hotel_sentiment.baseline import CHAR_NGRAM_RANGE, LOGREG_C
+    from baseline import CHAR_NGRAM_RANGE, LOGREG_C
 
     a = mod.CANDIDATES["A"]
     assert tuple(a["ngram_range"]) == tuple(CHAR_NGRAM_RANGE)

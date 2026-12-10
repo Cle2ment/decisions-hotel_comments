@@ -17,9 +17,9 @@ import pandas as pd
 import pytest
 import torch
 
-from hotel_sentiment.evaluate import evaluate_rows, evaluate_split
-from hotel_sentiment.metrics import predict_labels
-from hotel_sentiment.predict import (
+from evaluate import evaluate_rows, evaluate_split
+from metrics import predict_labels
+from predict import (
     DEFAULT_DECISION_THRESHOLD,
     OPTION_ORDER_AVERAGE_CURRENT_REVERSED,
     OPTION_ORDER_CHOICES,

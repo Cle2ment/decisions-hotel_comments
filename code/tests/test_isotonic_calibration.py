@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from hotel_sentiment.calibration import (
+from calibration import (
     HistogramCalibrator,
     apply_isotonic,
     fit_isotonic,
@@ -177,7 +177,7 @@ def test_isotonic_oof_probs_shape_range_and_determinism():
 
 def test_isotonic_oof_probs_reduces_ece_on_miscalibrated_data():
     """两组确定性错校准数据：OOF isotonic 后 ECE 严格下降。"""
-    from hotel_sentiment.metrics import expected_calibration_error
+    from metrics import expected_calibration_error
 
     probs = np.array([0.75] * 10 + [0.45] * 10)
     labels = np.array([1] * 10 + [0] * 10)
@@ -413,7 +413,7 @@ def test_histogram_predict_rejects_unfitted_and_invalid():
 
 def test_histogram_oof_probs_shape_determinism_and_ece_reduction():
     """OOF：形状/范围/确定性；错校准数据上 ECE 严格下降。"""
-    from hotel_sentiment.metrics import expected_calibration_error
+    from metrics import expected_calibration_error
 
     probs, labels = sample_data(n_per_class=8)
     oof1 = histogram_oof_probs(probs, labels, n_splits=4, seed=42, alpha=1.0)
@@ -585,7 +585,7 @@ def test_fit_script_default_repeats_one_unchanged(tmp_path):
 
 def test_fit_script_repeated_writes_merged_models_and_summary(tmp_path):
     """--repeats 3：合并 12 个模型，metrics 记录各 repeat 与均值/std 汇总。"""
-    from hotel_sentiment.metrics import compute_metrics
+    from metrics import compute_metrics
 
     pred_csv = write_predictions_csv(tmp_path)
     out_dir = tmp_path / "out_repeated"
@@ -689,7 +689,7 @@ def test_fit_script_rejects_bad_repeats(tmp_path):
 
 def test_fit_script_histogram_writes_model_metrics_and_config(tmp_path):
     """--method histogram：保存 histogram.joblib，config 记录 method/n_bins/alpha。"""
-    from hotel_sentiment.metrics import compute_metrics
+    from metrics import compute_metrics
 
     pred_csv = write_predictions_csv(tmp_path)
     out_dir = tmp_path / "out_hist"

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from hotel_sentiment.train import TrainConfig
+from train import TrainConfig
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "configs" / "laya_candidates.json"
 

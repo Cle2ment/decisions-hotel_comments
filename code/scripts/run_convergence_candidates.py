@@ -112,8 +112,8 @@ def main() -> int:
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
-    from hotel_sentiment.modeling import load_agent, snapshot_dir
-    from hotel_sentiment.train import load_split_csv, train_head
+    from modeling import load_agent, snapshot_dir
+    from train import load_split_csv, train_head
 
     matrix = load_matrix(args.config)
     out_root = Path(args.out_root)

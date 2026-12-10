@@ -10,7 +10,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+# 追加而非前置：扁平布局下 src/ 已是顶层模块，scripts/ 内有同名 predict.py，
+# 前置会让后续测试误导入 scripts/predict.py。
+sys.path.append(str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from run_crossfit_calibration import (  # ty: ignore[import-not-found]
     N_SPLITS,

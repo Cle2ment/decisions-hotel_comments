@@ -25,7 +25,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from hotel_sentiment.metrics import DEFAULT_N_BINS, DEFAULT_THRESHOLD
+from metrics import DEFAULT_N_BINS, DEFAULT_THRESHOLD
 
 DEFAULT_SEED = 42
 
@@ -91,7 +91,7 @@ def _load_split(data_dir: Path, name: str) -> pd.DataFrame:
 def main(argv=None) -> int:
     args = parse_args(argv)
     # 延迟导入：baseline 依赖 scikit-learn/joblib，保证 --help 在无依赖环境也可用。
-    from hotel_sentiment.baseline import run_baseline
+    from baseline import run_baseline
 
     train_df = _load_split(args.data_dir, "train")
     validation_df = _load_split(args.data_dir, "validation")

@@ -7,7 +7,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from hotel_sentiment.data import (
+from data import (
     _build_audit,
     load_raw,
     prepare_splits,

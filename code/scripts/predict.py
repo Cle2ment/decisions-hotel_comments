@@ -55,7 +55,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    from hotel_sentiment import predict as predict_mod
+    import predict as predict_mod
 
     if not args.online:
         predict_mod.enable_offline()
@@ -63,7 +63,7 @@ def main() -> int:
     if args.model:
         snap = Path(args.model)
     else:
-        from hotel_sentiment.modeling import snapshot_dir
+        from modeling import snapshot_dir
 
         snap = snapshot_dir(args.cache_dir)
     if not snap.exists():

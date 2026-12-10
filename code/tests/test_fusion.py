@@ -14,10 +14,10 @@ import pandas as pd
 import pytest
 import torch
 
-from hotel_sentiment import baseline
-from hotel_sentiment.calibration import apply_temperature
-from hotel_sentiment.evaluate import evaluate_rows, evaluate_split
-from hotel_sentiment.fusion import (
+import baseline
+from calibration import apply_temperature
+from evaluate import evaluate_rows, evaluate_split
+from fusion import (
     DEFAULT_REPO_ROOT,
     FusedBaseline,
     FusionConfig,
@@ -28,7 +28,7 @@ from hotel_sentiment.fusion import (
     resolve_baseline_path,
     validate_fusion_config,
 )
-from hotel_sentiment.predict import (
+from predict import (
     OPTION_ORDER_AVERAGE_CURRENT_REVERSED,
     predict_with_fallback_timed,
 )
@@ -961,7 +961,7 @@ class StubCalibrator:
 
 def make_isotonic(tmp_path, name="isotonic.joblib"):
     """用小数据拟合并保存一个真实 isotonic 校准器，返回 (model, 绝对路径)。"""
-    from hotel_sentiment.calibration import fit_isotonic, save_isotonic
+    from calibration import fit_isotonic, save_isotonic
 
     model = fit_isotonic([0.1, 0.2, 0.4, 0.6, 0.8, 0.9], [0, 0, 0, 1, 1, 1])
     path = save_isotonic(model, tmp_path / name)
@@ -1036,7 +1036,7 @@ def test_validate_calibration_config_rejects_invalid(mutation, exc, match):
 
 
 def test_load_fused_baseline_loads_calibrator_and_validates_path(tmp_path):
-    from hotel_sentiment.calibration import apply_isotonic
+    from calibration import apply_isotonic
 
     _, base_path = make_tiny_pipeline(tmp_path)
     model, iso_path = make_isotonic(tmp_path)
@@ -1132,7 +1132,7 @@ def test_fusion_metadata_records_calibration():
 
 def make_histogram(tmp_path, name="histogram.joblib"):
     """用小数据拟合并保存一个真实 histogram 校准器，返回 (model, 绝对路径)。"""
-    from hotel_sentiment.calibration import HistogramCalibrator, save_isotonic
+    from calibration import HistogramCalibrator, save_isotonic
 
     model = HistogramCalibrator(n_bins=5, alpha=1.0).fit(
         [0.1, 0.2, 0.4, 0.6, 0.8, 0.9], [0, 0, 0, 1, 1, 1]
@@ -1153,7 +1153,7 @@ def test_validate_calibration_config_allows_histogram():
 
 
 def test_load_fused_baseline_loads_histogram_calibrator(tmp_path):
-    from hotel_sentiment.calibration import apply_isotonic
+    from calibration import apply_isotonic
 
     _, base_path = make_tiny_pipeline(tmp_path)
     model, hist_path = make_histogram(tmp_path)
@@ -1178,7 +1178,7 @@ def test_load_fused_baseline_loads_histogram_calibrator(tmp_path):
 
 def test_fuse_probs_applies_histogram_calibrator_after_fusion(tmp_path):
     """histogram 与 isotonic 同一应用路径：在融合输出之后校准正类概率。"""
-    from hotel_sentiment.calibration import apply_isotonic
+    from calibration import apply_isotonic
 
     fusion = make_fusion()
     laya = np.array([[0.8, 0.2]])
@@ -1211,7 +1211,7 @@ def test_fusion_metadata_records_histogram_calibration():
 
 def make_platt(tmp_path, name="platt_fallback.joblib"):
     """用小数据拟合并保存一个真实 Platt 校准器，返回 (model, 绝对路径)。"""
-    from hotel_sentiment.calibration import fit_platt, save_isotonic
+    from calibration import fit_platt, save_isotonic
 
     model = fit_platt([0.1, 0.2, 0.4, 0.6, 0.8, 0.9], [0, 0, 0, 1, 1, 1])
     path = save_isotonic(model, tmp_path / name)
@@ -1295,7 +1295,7 @@ def test_validate_calibration_scope_rejects_invalid(mutation, match):
 
 
 def test_load_fused_baseline_loads_platt_calibrator(tmp_path):
-    from hotel_sentiment.calibration import apply_isotonic
+    from calibration import apply_isotonic
 
     _, base_path = make_tiny_pipeline(tmp_path)
     model, platt_path = make_platt(tmp_path)
@@ -1320,7 +1320,7 @@ def test_load_fused_baseline_loads_platt_calibrator(tmp_path):
 
 def test_fuse_probs_fallback_only_calibrates_only_fallback_rows():
     """scope='fallback_only'：仅 conf<threshold 行被校准，其余行保持 Laya 概率。"""
-    from hotel_sentiment.calibration import fit_isotonic
+    from calibration import fit_isotonic
 
     config = FusionConfig(
         method="confidence_fallback",
@@ -1340,7 +1340,7 @@ def test_fuse_probs_fallback_only_calibrates_only_fallback_rows():
 
     iso = fit_isotonic([0.2, 0.4, 0.6, 0.8], [0, 0, 1, 1])
     out = fuse_probs(laya, base, config, calibrator=iso)
-    from hotel_sentiment.calibration import apply_isotonic
+    from calibration import apply_isotonic
 
     calibrated_pos = apply_isotonic(iso, np.array([0.7]))
     assert out[0, 0] == pytest.approx(0.95)  # 高置信行保持 Laya 原概率
@@ -1403,7 +1403,7 @@ def test_fusion_metadata_records_calibration_scope():
 
 def make_direction(tmp_path, name="direction_isotonic.joblib"):
     """用小数据拟合并保存一个真实保方向校准器，返回 (model, 绝对路径)。"""
-    from hotel_sentiment.calibration import (
+    from calibration import (
         DirectionPreservingCalibrator,
         save_isotonic,
     )
@@ -1427,7 +1427,7 @@ def test_validate_calibration_config_allows_direction_isotonic():
 
 
 def test_load_fused_baseline_loads_direction_calibrator(tmp_path):
-    from hotel_sentiment.calibration import apply_isotonic
+    from calibration import apply_isotonic
 
     _, base_path = make_tiny_pipeline(tmp_path)
     model, dir_path = make_direction(tmp_path)
@@ -1447,7 +1447,7 @@ def test_load_fused_baseline_loads_direction_calibrator(tmp_path):
 
 def test_fuse_probs_direction_calibrator_preserves_fused_labels(tmp_path):
     """保方向校准器在融合/回退概率生成后应用：融合标签逐位不变。"""
-    from hotel_sentiment.calibration import (
+    from calibration import (
         DirectionPreservingCalibrator,
         apply_isotonic,
     )
@@ -1469,7 +1469,7 @@ def test_fuse_probs_direction_calibrator_preserves_fused_labels(tmp_path):
 
 def test_fuse_probs_direction_calibrator_fallback_only_preserves_fallback_labels():
     """fallback_only + 保方向校准：回退行类别不变，非回退行保持 Laya 概率。"""
-    from hotel_sentiment.calibration import DirectionPreservingCalibrator
+    from calibration import DirectionPreservingCalibrator
 
     config = FusionConfig(
         method="confidence_fallback",

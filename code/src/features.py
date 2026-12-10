@@ -25,7 +25,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from .modeling import MAX_LEN, MODEL_ID, REVISION
+from modeling import MAX_LEN, MODEL_ID, REVISION
 
 POOLING = "masked_mean_last_hidden_state"
 SPECIAL_TOKENS = "add_special_tokens=False"

@@ -18,7 +18,7 @@ from pathlib import Path
 # 允许未安装包时直接以脚本方式运行（code/ 为项目根）。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from hotel_sentiment.data import (
+from data import (
     DEFAULT_OUTPUT_DIR,
     DEFAULT_RATIOS,
     DEFAULT_SEED,
