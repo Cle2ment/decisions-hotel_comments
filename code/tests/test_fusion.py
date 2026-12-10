@@ -454,6 +454,7 @@ def test_fusion_metadata_records_weights_and_temperature():
         "confidence_threshold": None,
         "calibration_method": None,
         "calibration_model": None,
+        "calibration_scope": None,
     }
 
 
@@ -845,6 +846,7 @@ def test_evaluate_split_with_fusion_records_metadata_and_fuses_fallback(tmp_path
         "confidence_threshold": None,
         "calibration_method": None,
         "calibration_model": None,
+        "calibration_scope": None,
     }
     assert "baseline" in meta["latency_scope"]
     pred = pd.read_csv(tmp_path / "out" / "validation_predictions.csv").set_index("id")
@@ -1003,7 +1005,7 @@ def test_validate_calibration_config_valid_and_invalid():
     "mutation, exc, match",
     [
         (
-            {"calibration_method": "platt", "calibration_model": "iso.joblib"},
+            {"calibration_method": "sigmoid", "calibration_model": "iso.joblib"},
             ValueError,
             "calibration_method",
         ),
@@ -1202,3 +1204,195 @@ def test_fusion_metadata_records_histogram_calibration():
     assert meta is not None
     assert meta["calibration_method"] == "histogram"
     assert meta["calibration_model"] == "hist.joblib"
+
+
+# ---------------------------------------------------------------- platt 校准
+
+
+def make_platt(tmp_path, name="platt_fallback.joblib"):
+    """用小数据拟合并保存一个真实 Platt 校准器，返回 (model, 绝对路径)。"""
+    from hotel_sentiment.calibration import fit_platt, save_isotonic
+
+    model = fit_platt([0.1, 0.2, 0.4, 0.6, 0.8, 0.9], [0, 0, 0, 1, 1, 1])
+    path = save_isotonic(model, tmp_path / name)
+    return model, path
+
+
+def test_validate_calibration_config_allows_platt_scope_defaults_to_all():
+    cfg = validate_fusion_config(
+        calibration_fusion_config(
+            "b.joblib", "platt.joblib", calibration_method="platt"
+        )
+    )
+    assert cfg is not None
+    assert cfg.calibration_method == "platt"
+    assert cfg.calibration_scope == "all"  # 缺省归一化为 all（旧行为）
+
+
+def test_validate_calibration_scope_fallback_only():
+    cfg = validate_fusion_config(
+        {
+            "fusion": {
+                "method": "confidence_fallback",
+                "laya_weight": W_LAYA,
+                "baseline_weight": W_BASE,
+                "baseline_model": "b.joblib",
+                "confidence_threshold": 0.9,
+                "calibration_method": "platt",
+                "calibration_model": "platt.joblib",
+                "calibration_scope": "fallback_only",
+            }
+        }
+    )
+    assert cfg is not None
+    assert cfg.method == "confidence_fallback"
+    assert cfg.calibration_method == "platt"
+    assert cfg.calibration_scope == "fallback_only"
+
+
+@pytest.mark.parametrize(
+    "mutation, match",
+    [
+        ({"calibration_scope": "rows"}, "calibration_scope"),  # 非法值
+        ({"calibration_scope": 123}, "calibration_scope"),  # 非字符串
+        (
+            {
+                "method": "weighted_probability",
+                "confidence_threshold": None,
+                "calibration_scope": "fallback_only",
+            },
+            "fallback_only",  # 需要 confidence_fallback 定位回退行
+        ),
+    ],
+)
+def test_validate_calibration_scope_rejects_invalid(mutation, match):
+    fusion = {
+        "method": "confidence_fallback",
+        "laya_weight": W_LAYA,
+        "baseline_weight": W_BASE,
+        "baseline_model": "b.joblib",
+        "confidence_threshold": 0.9,
+        "calibration_method": "platt",
+        "calibration_model": "platt.joblib",
+    }
+    fusion.update(mutation)
+    with pytest.raises(ValueError, match=match):
+        validate_fusion_config({"fusion": fusion})
+    # scope 无 calibration_method → 拒绝
+    with pytest.raises(ValueError, match="calibration_scope"):
+        validate_fusion_config(
+            {
+                "fusion": {
+                    "method": "confidence_fallback",
+                    "laya_weight": W_LAYA,
+                    "baseline_weight": W_BASE,
+                    "baseline_model": "b.joblib",
+                    "confidence_threshold": 0.9,
+                    "calibration_scope": "all",
+                }
+            }
+        )
+
+
+def test_load_fused_baseline_loads_platt_calibrator(tmp_path):
+    from hotel_sentiment.calibration import apply_isotonic
+
+    _, base_path = make_tiny_pipeline(tmp_path)
+    model, platt_path = make_platt(tmp_path)
+    fused = load_fused_baseline(
+        calibration_fusion_config(base_path, platt_path, calibration_method="platt"),
+        tmp_path,
+    )
+    assert fused is not None and fused.calibrator is not None
+    np.testing.assert_allclose(
+        apply_isotonic(fused.calibrator, [0.3, 0.7]),
+        apply_isotonic(model, [0.3, 0.7]),
+        rtol=1e-12,
+    )
+    with pytest.raises(FileNotFoundError, match="calibration_model"):
+        load_fused_baseline(
+            calibration_fusion_config(
+                base_path, tmp_path / "nope.joblib", calibration_method="platt"
+            ),
+            tmp_path,
+        )
+
+
+def test_fuse_probs_fallback_only_calibrates_only_fallback_rows():
+    """scope='fallback_only'：仅 conf<threshold 行被校准，其余行保持 Laya 概率。"""
+    from hotel_sentiment.calibration import fit_isotonic
+
+    config = FusionConfig(
+        method="confidence_fallback",
+        laya_weight=W_LAYA,
+        baseline_weight=W_BASE,
+        baseline_model="stub.joblib",
+        confidence_threshold=0.9,
+        calibration_method="platt",
+        calibration_model="platt.joblib",
+        calibration_scope="fallback_only",
+    )
+    # 行0 conf=0.95（高置信）、行1 conf=0.9（边界，不回退）、行2 conf=0.5（回退）
+    laya = np.array([[0.95, 0.05], [0.9, 0.1], [0.5, 0.5]])
+    base = np.array([0.3, 0.3, 0.7])
+    raw = fuse_probs(laya, base, config)
+    np.testing.assert_allclose(raw[:, 0], [0.95, 0.9, 0.7], rtol=1e-12)
+
+    iso = fit_isotonic([0.2, 0.4, 0.6, 0.8], [0, 0, 1, 1])
+    out = fuse_probs(laya, base, config, calibrator=iso)
+    from hotel_sentiment.calibration import apply_isotonic
+
+    calibrated_pos = apply_isotonic(iso, np.array([0.7]))
+    assert out[0, 0] == pytest.approx(0.95)  # 高置信行保持 Laya 原概率
+    assert out[1, 0] == pytest.approx(0.9)  # 边界行（conf==threshold）保持
+    assert out[2, 0] == pytest.approx(calibrated_pos[0])  # 仅回退行被校准
+    np.testing.assert_allclose(out[:, 1], 1.0 - out[:, 0], rtol=1e-12)
+
+    # scope 缺省（None → all）与显式 'all'：全部行校准（旧行为不变）
+    config_none = FusionConfig(
+        method="confidence_fallback",
+        laya_weight=W_LAYA,
+        baseline_weight=W_BASE,
+        baseline_model="stub.joblib",
+        confidence_threshold=0.9,
+        calibration_method="platt",
+        calibration_model="platt.joblib",
+    )
+    config_all = FusionConfig(
+        method="confidence_fallback",
+        laya_weight=W_LAYA,
+        baseline_weight=W_BASE,
+        baseline_model="stub.joblib",
+        confidence_threshold=0.9,
+        calibration_method="platt",
+        calibration_model="platt.joblib",
+        calibration_scope="all",
+    )
+    out_none = fuse_probs(laya, base, config_none, calibrator=iso)
+    out_all = fuse_probs(laya, base, config_all, calibrator=iso)
+    np.testing.assert_array_equal(out_none, out_all)
+    np.testing.assert_allclose(
+        out_all[:, 0], apply_isotonic(iso, raw[:, 0]), rtol=1e-12
+    )
+    assert out_all[0, 0] != pytest.approx(0.95)  # all 模式高置信行也被校准
+    # 校准器为 None 时 scope 不影响输出（无校准旧行为）
+    np.testing.assert_array_equal(
+        fuse_probs(laya, base, config), fuse_probs(laya, base, config_none)
+    )
+
+
+def test_fusion_metadata_records_calibration_scope():
+    cfg = FusionConfig(
+        method="confidence_fallback",
+        laya_weight=0.9,
+        baseline_weight=0.1,
+        baseline_model="b.joblib",
+        confidence_threshold=0.9,
+        calibration_method="platt",
+        calibration_model="platt.joblib",
+        calibration_scope="fallback_only",
+    )
+    meta = fusion_metadata(cfg)
+    assert meta is not None
+    assert meta["calibration_method"] == "platt"
+    assert meta["calibration_scope"] == "fallback_only"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import joblib
 import numpy as np
@@ -208,9 +209,10 @@ def apply_isotonic(model, prob_positive) -> np.ndarray:
     """用已拟合的概率校准器变换正类概率，返回 clip 到 [0,1] 的数组。
 
     ``model`` 可以是任何带 ``predict`` 方法的已拟合校准器（单个
-    IsotonicRegression、``HistogramCalibrator`` 等），也可以是这类模型的
-    列表/元组（bagging）：列表时逐模型 predict 后取均值再 clip，降低单模型
-    方差。空列表或非法类型明确报错。对 isotonic 模型行为与既有版本一致。
+    IsotonicRegression、``HistogramCalibrator``、``PlattCalibrator`` 等），
+    也可以是这类模型的列表/元组（bagging）：列表时逐模型 predict 后取均值
+    再 clip，降低单模型方差。空列表或非法类型明确报错。对 isotonic 模型
+    行为与既有版本一致。
     """
     p = np.asarray(prob_positive, dtype=np.float64).ravel()
     if p.size == 0:
@@ -438,6 +440,89 @@ def histogram_oof_probs(
         model = HistogramCalibrator(n_bins=n_bins, alpha=alpha).fit(
             p[train_idx], y[train_idx]
         )
+        oof[held_idx] = apply_isotonic(model, p[held_idx])
+    if np.isnan(oof).any():
+        raise RuntimeError("OOF 校准存在未覆盖样本")
+    return oof
+
+
+# ---------------------------------------------------------------- Platt 校准
+
+_LOGIT_CLIP_EPS = 1e-6  # logit 转换前 clip 下界，防 p=0/1 产生无穷
+_PLATT_LR_PARAMS = {"C": 10.0, "max_iter": 2000, "random_state": 13}
+
+
+def _logit_clip(p: np.ndarray) -> np.ndarray:
+    """正类概率的 logit 转换；先 clip 到 [1e-6, 1-1e-6] 防 0/1 产生无穷。"""
+    q = np.clip(p, _LOGIT_CLIP_EPS, 1.0 - _LOGIT_CLIP_EPS)
+    return np.log(q / (1.0 - q))
+
+
+class PlattCalibrator:
+    """Platt（logistic）概率校准器：logit 特征上的 LogisticRegression。
+
+    ``fit`` 输入与 isotonic 相同的 ``prob_positive``/``labels``，内部先做
+    logit 变换（p clip 到 [1e-6, 1-1e-6]）再拟合固定超参的
+    ``LogisticRegression(C=10, max_iter=2000, random_state=13)``（一维特征）；
+    ``predict`` 返回正类概率并 clip 到 [0,1]。``predict`` 语义与
+    IsotonicRegression 一致，可直接用于 ``apply_isotonic`` 与
+    ``save_isotonic``/``load_isotonic``。只能在 validation 上拟合，
+    禁止接触 test。
+    """
+
+    def __init__(self, C: float = 10.0, max_iter: int = 2000, random_state: int = 13):
+        self.C = float(C)
+        self.max_iter = int(max_iter)
+        self.random_state = int(random_state)
+        self.lr_: Any = None  # 延迟创建的 LogisticRegression（fit 后存在）
+
+    def fit(self, prob_positive, labels) -> PlattCalibrator:
+        from sklearn.linear_model import LogisticRegression
+
+        p, y = _validate_prob_labels(prob_positive, labels)
+        z = _logit_clip(p).reshape(-1, 1)
+        lr = LogisticRegression(
+            C=self.C, max_iter=self.max_iter, random_state=self.random_state
+        )
+        lr.fit(z, y)
+        self.lr_ = lr
+        return self
+
+    def predict(self, prob_positive) -> np.ndarray:
+        if self.lr_ is None:
+            raise ValueError("PlattCalibrator 尚未 fit，无法 predict")
+        p = np.asarray(prob_positive, dtype=np.float64).ravel()
+        if p.size == 0:
+            raise ValueError("prob_positive 为空")
+        if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
+            raise ValueError("prob_positive 必须位于 [0, 1]")
+        z = _logit_clip(p).reshape(-1, 1)
+        proba = self.lr_.predict_proba(z)
+        return np.clip(np.asarray(proba[:, 1], dtype=np.float64), 0.0, 1.0)
+
+
+def fit_platt(prob_positive, labels) -> PlattCalibrator:
+    """在 (prob_positive, labels) 上拟合 Platt 校准器（等价 ``.fit``）。
+
+    只能在 validation 上拟合，禁止接触 test。
+    """
+    return PlattCalibrator().fit(prob_positive, labels)
+
+
+def platt_oof_probs(
+    prob_positive, labels, n_splits: int = 5, seed: int = 42
+) -> np.ndarray:
+    """分层 K 折 OOF Platt 校准概率（与 isotonic OOF 同一折划分与校验）。
+
+    每折只用其余折拟合 ``fit_platt``；返回与输入等长的 OOF 校准概率，
+    每类样本数必须 >= n_splits。禁止接触 test。
+    """
+    p, y = _validate_prob_labels(prob_positive, labels)
+    oof = np.full(p.shape, np.nan, dtype=np.float64)
+    for train_idx, held_idx in _stratified_kfold(y, n_splits, seed).split(
+        p.reshape(-1, 1), y
+    ):
+        model = fit_platt(p[train_idx], y[train_idx])
         oof[held_idx] = apply_isotonic(model, p[held_idx])
     if np.isnan(oof).any():
         raise RuntimeError("OOF 校准存在未覆盖样本")

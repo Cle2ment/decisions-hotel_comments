@@ -67,10 +67,20 @@ FUSION_METHODS = (
     FUSION_METHOD_CONFIDENCE_FALLBACK,
 )
 
-#: 可选的融合后概率校准方法（isotonic 保序回归 / histogram 等宽分箱）。
+#: 可选的融合后概率校准方法（isotonic / histogram / platt）。
 CALIBRATION_METHOD_ISOTONIC = "isotonic"
 CALIBRATION_METHOD_HISTOGRAM = "histogram"
-CALIBRATION_METHODS = (CALIBRATION_METHOD_ISOTONIC, CALIBRATION_METHOD_HISTOGRAM)
+CALIBRATION_METHOD_PLATT = "platt"
+CALIBRATION_METHODS = (
+    CALIBRATION_METHOD_ISOTONIC,
+    CALIBRATION_METHOD_HISTOGRAM,
+    CALIBRATION_METHOD_PLATT,
+)
+
+#: 校准器应用范围：all（全部融合输出，默认）或 fallback_only（仅回退行）。
+CALIBRATION_SCOPE_ALL = "all"
+CALIBRATION_SCOPE_FALLBACK_ONLY = "fallback_only"
+CALIBRATION_SCOPES = (CALIBRATION_SCOPE_ALL, CALIBRATION_SCOPE_FALLBACK_ONLY)
 
 #: fusion 配置允许的键（其余键报错，防止拼写漂移静默生效）。
 FUSION_ALLOWED_KEYS = (
@@ -82,6 +92,7 @@ FUSION_ALLOWED_KEYS = (
     "confidence_threshold",
     "calibration_method",
     "calibration_model",
+    "calibration_scope",
 )
 
 #: 仓库根（code/src/hotel_sentiment/fusion.py 的上三级），相对 baseline 路径的基准。
@@ -105,8 +116,9 @@ class FusionConfig:
     baseline_model: str  # 配置原样路径（metadata 记录用）
     temperature: float | None = None
     confidence_threshold: float | None = None
-    calibration_method: str | None = None  # "isotonic" 或 "histogram"
+    calibration_method: str | None = None  # "isotonic" / "histogram" / "platt"
     calibration_model: str | None = None  # 校准器路径（metadata 记录用）
+    calibration_scope: str | None = None  # "all"（默认归一化）或 "fallback_only"
 
 
 @dataclass(frozen=True)
@@ -206,6 +218,31 @@ def validate_fusion_config(run_config: dict) -> FusionConfig | None:
             )
     elif calibration_model is not None:
         raise ValueError("fusion.calibration_model 必须与 calibration_method 一起给出")
+    calibration_scope = raw.get("calibration_scope")
+    if calibration_scope is not None:
+        if calibration_method is None:
+            raise ValueError(
+                "fusion.calibration_scope 必须与 calibration_method 一起给出"
+            )
+        if (
+            not isinstance(calibration_scope, str)
+            or calibration_scope not in CALIBRATION_SCOPES
+        ):
+            raise ValueError(
+                f"fusion.calibration_scope 只支持 {list(CALIBRATION_SCOPES)}，"
+                f"得到 {calibration_scope!r}"
+            )
+        if (
+            calibration_scope == CALIBRATION_SCOPE_FALLBACK_ONLY
+            and method != FUSION_METHOD_CONFIDENCE_FALLBACK
+        ):
+            raise ValueError(
+                "fusion.calibration_scope='fallback_only' 需要 method="
+                f"'{FUSION_METHOD_CONFIDENCE_FALLBACK}'（需按置信度定位回退行），"
+                f"得到 method={method!r}"
+            )
+    elif calibration_method is not None:
+        calibration_scope = CALIBRATION_SCOPE_ALL  # 默认范围：全部输出
     return FusionConfig(
         method=method,
         laya_weight=laya_weight,
@@ -215,6 +252,7 @@ def validate_fusion_config(run_config: dict) -> FusionConfig | None:
         confidence_threshold=confidence_threshold,
         calibration_method=calibration_method,
         calibration_model=calibration_model,
+        calibration_scope=calibration_scope,
     )
 
 
@@ -275,6 +313,7 @@ def fusion_metadata(config: FusionConfig | None) -> dict[str, Any] | None:
         "confidence_threshold": config.confidence_threshold,
         "calibration_method": config.calibration_method,
         "calibration_model": config.calibration_model,
+        "calibration_scope": config.calibration_scope,
     }
 
 
@@ -298,9 +337,11 @@ def fuse_probs(
 
     配置含 ``temperature`` 时先对 ``[p, 1-p]`` 取 log（clip 到 1e-12）
     再套用 ``calibration.apply_temperature``（该函数期望 logits，直接传
-    概率会把分布错误地压向 0.5）；随后若给出 ``calibrator``（isotonic 或
-    histogram，与 ``load_fused_baseline`` 加载的一致），对输出正类概率再做
-    一次 ``apply_isotonic`` 并重组 ``[pos, 1-pos]``。缺省无校准器行为不变。
+    概率会把分布错误地压向 0.5）；随后若给出 ``calibrator``（isotonic /
+    histogram / platt，与 ``load_fused_baseline`` 加载的一致），按
+    ``calibration_scope`` 应用：``all``（默认）对全部输出正类概率校准，
+    ``fallback_only`` 仅对 confidence_fallback 模式下回退到 baseline 的行
+    （Laya 置信度 < 阈值）校准，其余行保持 Laya 原概率。缺省无校准器行为不变。
     """
     p_laya = np.asarray(probs_laya, dtype=np.float64)
     if p_laya.ndim != 2 or p_laya.shape[-1] != 2:
@@ -328,6 +369,25 @@ def fuse_probs(
         pair = apply_temperature(log_pair, config.temperature)
     if calibrator is not None:
         # 校准器在全部融合/温度缩放之后应用；空评论回退同样经过此路径
-        pos = apply_isotonic(calibrator, pair[:, 0])
-        pair = np.stack([pos, 1.0 - pos], axis=-1)
+        if config.calibration_scope == CALIBRATION_SCOPE_FALLBACK_ONLY:
+            # 仅校准回退到 baseline 的行（该行融合输出恰为 baseline 概率）；
+            # 其余行保持融合概率（即 Laya 原概率）不变
+            if (
+                config.method != FUSION_METHOD_CONFIDENCE_FALLBACK
+                or config.confidence_threshold is None
+            ):  # 配置校验已保证，防御式检查
+                raise ValueError(
+                    "calibration_scope='fallback_only' 需要 confidence_fallback "
+                    "方法与 confidence_threshold"
+                )
+            confidence = np.maximum(p_laya[:, 0], 1.0 - p_laya[:, 0])
+            fallback_mask = confidence < config.confidence_threshold
+            pos = pair[:, 0].copy()
+            if fallback_mask.any():
+                pos[fallback_mask] = apply_isotonic(calibrator, pair[fallback_mask, 0])
+            pair = np.stack([pos, 1.0 - pos], axis=-1)
+        else:
+            # scope=all（默认）：全部行校准，旧行为不变
+            pos = apply_isotonic(calibrator, pair[:, 0])
+            pair = np.stack([pos, 1.0 - pos], axis=-1)
     return pair

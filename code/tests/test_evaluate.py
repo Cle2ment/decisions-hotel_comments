@@ -224,7 +224,7 @@ def test_evaluate_split_rejects_invalid_calibration_config(tmp_path):
             "laya_weight": 0.9,
             "baseline_weight": 0.1,
             "baseline_model": str(base_path),
-            "calibration_method": "platt",
+            "calibration_method": "sigmoid",  # 仍非法的方法名（platt 已合法）
             "calibration_model": str(tmp_path / "x.joblib"),
         },
     }
