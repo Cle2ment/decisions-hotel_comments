@@ -70,15 +70,16 @@ uv run python scripts/run_baseline.py \
 ```bash
 uv run python scripts/train_laya.py \
   --out ../artifacts/runs/manual \
-  --epochs 6 --head-lr 0.0005 --micro-batch 1 --device cuda
+  --epochs 6 --head-lr 0.0005 --micro-batch 1 \
+  --shuffle-options --device cuda
 ```
 
 训练结束后检查 `../artifacts/runs/manual/`：
 
 - `head.pt`：最佳决策头；
-- `config.json`：模型 revision、512 tokens、训练配置和编码器指纹；
+- `config.json`：模型 revision、512 tokens、训练配置、编码器指纹和双顺序推理配置；
 - `history.json`：逐 step 损失和每轮验证指标；
-- `temperature.json`：验证集拟合的温度；
+- `temperature.json`：按双顺序概率平均口径在验证集拟合的联合温度；
 - `summary.json`：最佳 epoch、验证 Macro-F1 和 ECE。
 
 再运行统一评测：
@@ -106,7 +107,7 @@ uv run python scripts/analyze_errors.py \
 
 应生成 `slice_metrics.json`、`slice_predictions.csv` 和 `failure_cases.csv`。这些分片是规则候选，失败原因仍需人工复核，不能把字符串命中当作人工标注结论。
 
-最终冻结参考值：Laya validation Macro-F1 约 0.8902、ECE 约 0.0184；test Macro-F1 约 0.8709、ECE 约 0.0188。最终 test 低于优化基线的 Macro-F1，但 ECE 明显更低。
+最终冻结参考值：J_rotation6 双顺序平均的 validation Macro-F1 约 0.8987、ECE 约 0.0208；test Macro-F1 约 0.8741、ECE 约 0.0191。最终 test 低于优化基线的 Macro-F1，但 ECE 明显更低；双顺序推理耗时包含两次前向。
 
 ### 候选矩阵的暂停与恢复
 
