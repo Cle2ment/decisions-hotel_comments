@@ -452,6 +452,8 @@ def test_fusion_metadata_records_weights_and_temperature():
         "baseline_model": "b.joblib",
         "temperature": FUSION_TEMPERATURE,
         "confidence_threshold": None,
+        "calibration_method": None,
+        "calibration_model": None,
     }
 
 
@@ -841,6 +843,8 @@ def test_evaluate_split_with_fusion_records_metadata_and_fuses_fallback(tmp_path
         "baseline_model": str(model_path),
         "temperature": None,
         "confidence_threshold": None,
+        "calibration_method": None,
+        "calibration_model": None,
     }
     assert "baseline" in meta["latency_scope"]
     pred = pd.read_csv(tmp_path / "out" / "validation_predictions.csv").set_index("id")
@@ -935,3 +939,187 @@ def test_saved_pipeline_loads_via_joblib(tmp_path):
         baseline.predict_proba_positive(pipe, texts),
         rtol=1e-12,
     )
+
+
+# ---------------------------------------------------------------- isotonic 校准
+
+
+class StubCalibrator:
+    """假校准器：predict 返回固定值并记录输入（接口与 IsotonicRegression 一致）。"""
+
+    def __init__(self, out: float = 0.42):
+        self.out = float(out)
+        self.calls: list[np.ndarray] = []
+
+    def predict(self, p):
+        p = np.asarray(p, dtype=np.float64)
+        self.calls.append(p.copy())
+        return np.full(p.shape, self.out)
+
+
+def make_isotonic(tmp_path, name="isotonic.joblib"):
+    """用小数据拟合并保存一个真实 isotonic 校准器，返回 (model, 绝对路径)。"""
+    from hotel_sentiment.calibration import fit_isotonic, save_isotonic
+
+    model = fit_isotonic([0.1, 0.2, 0.4, 0.6, 0.8, 0.9], [0, 0, 0, 1, 1, 1])
+    path = save_isotonic(model, tmp_path / name)
+    return model, path
+
+
+def calibration_fusion_config(base_path, calib_path, **extra):
+    fusion = {
+        "method": "weighted_probability",
+        "laya_weight": W_LAYA,
+        "baseline_weight": W_BASE,
+        "baseline_model": str(base_path),
+        "calibration_method": "isotonic",
+        "calibration_model": str(calib_path),
+    }
+    fusion.update(extra)
+    return {"fusion": fusion}
+
+
+def test_validate_calibration_config_valid_and_invalid():
+    cfg = validate_fusion_config(calibration_fusion_config("b.joblib", "iso.joblib"))
+    assert cfg is not None
+    assert cfg.calibration_method == "isotonic"
+    assert cfg.calibration_model == "iso.joblib"
+    # 缺省无校准字段 → None（行为不变）
+    plain = validate_fusion_config(
+        {
+            "fusion": {
+                "method": "weighted_probability",
+                "laya_weight": 0.9,
+                "baseline_weight": 0.1,
+                "baseline_model": "b.joblib",
+            }
+        }
+    )
+    assert plain is not None
+    assert plain.calibration_method is None and plain.calibration_model is None
+
+
+@pytest.mark.parametrize(
+    "mutation, exc, match",
+    [
+        (
+            {"calibration_method": "platt", "calibration_model": "iso.joblib"},
+            ValueError,
+            "calibration_method",
+        ),
+        ({"calibration_method": "isotonic"}, ValueError, "calibration_model"),
+        (
+            {"calibration_method": "isotonic", "calibration_model": "  "},
+            ValueError,
+            "calibration_model",
+        ),
+        (
+            {"calibration_method": "isotonic", "calibration_model": 123},
+            ValueError,
+            "calibration_model",
+        ),
+        ({"calibration_model": "iso.joblib"}, ValueError, "calibration_method"),
+    ],
+)
+def test_validate_calibration_config_rejects_invalid(mutation, exc, match):
+    fusion = {
+        "method": "weighted_probability",
+        "laya_weight": 0.9,
+        "baseline_weight": 0.1,
+        "baseline_model": "b.joblib",
+    }
+    fusion.update(mutation)
+    with pytest.raises(exc, match=match):
+        validate_fusion_config({"fusion": fusion})
+
+
+def test_load_fused_baseline_loads_calibrator_and_validates_path(tmp_path):
+    from hotel_sentiment.calibration import apply_isotonic
+
+    _, base_path = make_tiny_pipeline(tmp_path)
+    model, iso_path = make_isotonic(tmp_path)
+    fused = load_fused_baseline(
+        calibration_fusion_config(base_path, iso_path), tmp_path
+    )
+    assert fused is not None and fused.calibrator is not None
+    np.testing.assert_allclose(
+        apply_isotonic(fused.calibrator, [0.3, 0.7]),
+        apply_isotonic(model, [0.3, 0.7]),
+        rtol=1e-12,
+    )
+    with pytest.raises(FileNotFoundError, match="calibration_model"):
+        load_fused_baseline(
+            calibration_fusion_config(base_path, tmp_path / "nope.joblib"), tmp_path
+        )
+
+
+def test_fuse_probs_applies_calibrator_after_fusion():
+    """isotonic 在融合输出之后应用；空回退（0.5）走同一路径。"""
+    fusion = make_fusion()
+    laya = np.array([[0.8, 0.2]])
+    base = np.array([0.3])
+    raw = fuse_probs(laya, base, fusion.config)
+    model = StubCalibrator(out=0.42)
+    out = fuse_probs(laya, base, fusion.config, calibrator=model)
+    np.testing.assert_allclose(out, [[0.42, 0.58]], rtol=1e-12)
+    np.testing.assert_allclose(
+        model.calls[0], raw[:, 0], rtol=1e-12
+    )  # 校准作用于融合结果
+    # 不传 calibrator 与旧行为逐位一致
+    np.testing.assert_array_equal(
+        raw, fuse_probs(laya, base, fusion.config, calibrator=None)
+    )
+
+
+def test_fuse_probs_calibrator_applies_after_temperature():
+    """temperature 与 isotonic 同时存在：先 log 温度缩放，再 isotonic。"""
+    fusion = make_fusion(temperature=FUSION_TEMPERATURE)
+    laya = np.array([[0.8, 0.2]])
+    base = np.array([0.3])
+    tempered = fuse_probs(laya, base, fusion.config)
+    model = StubCalibrator(out=0.42)
+    out = fuse_probs(laya, base, fusion.config, calibrator=model)
+    np.testing.assert_allclose(model.calls[0], tempered[:, 0], rtol=1e-12)
+    np.testing.assert_allclose(out, [[0.42, 0.58]], rtol=1e-12)
+
+
+def test_predict_with_fallback_timed_calibrates_nonempty_and_fallback():
+    """predict 路径：非空与空回退都经校准器，校准调用在计时段内。"""
+    agent = FakeAgent()
+    stub = StubCalibrator(out=0.42)
+    fusion = FusedBaseline(
+        config=FusionConfig(
+            method="weighted_probability",
+            laya_weight=W_LAYA,
+            baseline_weight=W_BASE,
+            baseline_model="stub.joblib",
+            calibration_method="isotonic",
+            calibration_model="stub_iso.joblib",
+        ),
+        pipeline=StubBaseline(prob=0.3),
+        calibrator=stub,
+    )
+    probs, preds, mask, latencies = predict_with_fallback_timed(
+        agent, ["好", ""], TEMPERATURE, HEAD_MAX_LEN, MAX_LEN, fusion=fusion
+    )
+    assert mask.tolist() == [False, True]
+    assert len(stub.calls) == 2  # 非空批 + 空回退组各一次
+    np.testing.assert_allclose(probs[:, 0], [0.42, 0.42], rtol=1e-12)
+    assert latencies[1] == 0.0
+    assert latencies[0] > 0
+    np.testing.assert_array_equal(preds, [0, 0])  # 0.42 < 0.5 判 0
+
+
+def test_fusion_metadata_records_calibration():
+    cfg = FusionConfig(
+        method="weighted_probability",
+        laya_weight=0.9,
+        baseline_weight=0.1,
+        baseline_model="b.joblib",
+        calibration_method="isotonic",
+        calibration_model="iso.joblib",
+    )
+    meta = fusion_metadata(cfg)
+    assert meta is not None
+    assert meta["calibration_method"] == "isotonic"
+    assert meta["calibration_model"] == "iso.joblib"

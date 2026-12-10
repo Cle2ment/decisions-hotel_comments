@@ -34,8 +34,12 @@ run config 可选 ``fusion`` 字段（缺省 = 不融合，行为与既有口径
 - 可选 ``temperature``（有限正数）：对融合后的 ``[p, 1-p]`` 先取 log
   （clip 到 1e-12）得到 log 概率，再调用 ``calibration.apply_temperature``
   做最终校准（等价于 ``p^(1/T)`` 归一化）；缺省不改变融合概率；
+- 可选 isotonic 概率校准：``calibration_method="isotonic"`` +
+  ``calibration_model``（路径解析与 ``baseline_model`` 一致）指定 validation
+  上拟合的保序回归校准器；在每次 ``fuse_probs`` 输出（含可选温度缩放）后
+  应用，空评论回退同样校准；缺省无校准器行为不变；
 - ``baseline_model`` 相对路径基于仓库根解析，不硬编码本机绝对路径；
-- fusion 存在时推理耗时必须包含 baseline 概率计算（调用方在计时段内调用）。
+- fusion 存在时推理耗时必须包含 baseline 概率计算与校准（调用方在计时段内调用）。
 """
 
 from __future__ import annotations
@@ -48,7 +52,7 @@ from typing import Any
 import numpy as np
 
 from .baseline import load_model, predict_proba_positive
-from .calibration import apply_temperature
+from .calibration import apply_isotonic, apply_temperature, load_isotonic
 
 #: 融合方法：正类概率加权平均（默认）。
 FUSION_METHOD_WEIGHTED_PROBABILITY = "weighted_probability"
@@ -62,6 +66,10 @@ FUSION_METHODS = (
     FUSION_METHOD_CONFIDENCE_FALLBACK,
 )
 
+#: 可选的融合后概率校准方法（目前仅 isotonic）。
+CALIBRATION_METHOD_ISOTONIC = "isotonic"
+CALIBRATION_METHODS = (CALIBRATION_METHOD_ISOTONIC,)
+
 #: fusion 配置允许的键（其余键报错，防止拼写漂移静默生效）。
 FUSION_ALLOWED_KEYS = (
     "method",
@@ -70,6 +78,8 @@ FUSION_ALLOWED_KEYS = (
     "baseline_model",
     "temperature",
     "confidence_threshold",
+    "calibration_method",
+    "calibration_model",
 )
 
 #: 仓库根（code/src/hotel_sentiment/fusion.py 的上三级），相对 baseline 路径的基准。
@@ -93,14 +103,17 @@ class FusionConfig:
     baseline_model: str  # 配置原样路径（metadata 记录用）
     temperature: float | None = None
     confidence_threshold: float | None = None
+    calibration_method: str | None = None  # 目前仅 "isotonic"
+    calibration_model: str | None = None  # 校准器路径（metadata 记录用）
 
 
 @dataclass(frozen=True)
 class FusedBaseline:
-    """运行期融合决策头：校验后的配置 + 已加载的 sklearn Pipeline。"""
+    """运行期融合决策头：校验后的配置 + 已加载的 sklearn Pipeline + 可选校准器。"""
 
     config: FusionConfig
     pipeline: Any
+    calibrator: Any = None
 
 
 def _validate_weight(value: Any, name: str) -> float:
@@ -176,6 +189,21 @@ def validate_fusion_config(run_config: dict) -> FusionConfig | None:
             f"fusion.confidence_threshold 仅 confidence_fallback 方法支持，"
             f"{method!r} 不接受该字段"
         )
+    calibration_method = raw.get("calibration_method")
+    calibration_model = raw.get("calibration_model")
+    if calibration_method is not None:
+        if calibration_method not in CALIBRATION_METHODS:
+            raise ValueError(
+                f"fusion.calibration_method 只支持 {list(CALIBRATION_METHODS)}，"
+                f"得到 {calibration_method!r}"
+            )
+        if not isinstance(calibration_model, str) or not calibration_model.strip():
+            raise ValueError(
+                f"fusion.calibration_method={calibration_method!r} 需要非空 "
+                f"calibration_model 路径，得到 {calibration_model!r}"
+            )
+    elif calibration_model is not None:
+        raise ValueError("fusion.calibration_model 必须与 calibration_method 一起给出")
     return FusionConfig(
         method=method,
         laya_weight=laya_weight,
@@ -183,6 +211,8 @@ def validate_fusion_config(run_config: dict) -> FusionConfig | None:
         baseline_model=baseline_model,
         temperature=temperature,
         confidence_threshold=confidence_threshold,
+        calibration_method=calibration_method,
+        calibration_model=calibration_model,
     )
 
 
@@ -210,12 +240,22 @@ def load_fusion_baseline(
 def load_fused_baseline(
     run_config: dict, repo_root: str | Path | None = None
 ) -> FusedBaseline | None:
-    """一步完成校验 + 加载；无 fusion 配置时返回 None。"""
+    """一步完成校验 + 加载（baseline 与可选校准器）；无 fusion 配置时返回 None。"""
     config = validate_fusion_config(run_config)
     if config is None:
         return None
+    calibrator = None
+    if config.calibration_method == CALIBRATION_METHOD_ISOTONIC:
+        if config.calibration_model is None:  # 校验已保证，防御式收窄类型
+            raise ValueError("isotonic 校准缺少 calibration_model")
+        calib_path = resolve_baseline_path(config.calibration_model, repo_root)
+        if not calib_path.exists():
+            raise FileNotFoundError(f"fusion.calibration_model 不存在: {calib_path}")
+        calibrator = load_isotonic(calib_path)
     return FusedBaseline(
-        config=config, pipeline=load_fusion_baseline(config, repo_root)
+        config=config,
+        pipeline=load_fusion_baseline(config, repo_root),
+        calibrator=calibrator,
     )
 
 
@@ -230,6 +270,8 @@ def fusion_metadata(config: FusionConfig | None) -> dict[str, Any] | None:
         "baseline_model": config.baseline_model,
         "temperature": config.temperature,
         "confidence_threshold": config.confidence_threshold,
+        "calibration_method": config.calibration_method,
+        "calibration_model": config.calibration_model,
     }
 
 
@@ -239,7 +281,10 @@ def baseline_prob_positive(pipeline: Any, reviews: list[str]) -> np.ndarray:
 
 
 def fuse_probs(
-    probs_laya: np.ndarray, prob_baseline: np.ndarray, config: FusionConfig
+    probs_laya: np.ndarray,
+    prob_baseline: np.ndarray,
+    config: FusionConfig,
+    calibrator: Any = None,
 ) -> np.ndarray:
     """按配置融合 Laya (N,2) 概率与 baseline (N,) 正类概率，返回 (N,2)。
 
@@ -250,7 +295,9 @@ def fuse_probs(
 
     配置含 ``temperature`` 时先对 ``[p, 1-p]`` 取 log（clip 到 1e-12）
     再套用 ``calibration.apply_temperature``（该函数期望 logits，直接传
-    概率会把分布错误地压向 0.5），否则原样返回融合结果。
+    概率会把分布错误地压向 0.5）；随后若给出 ``calibrator``（isotonic，
+    与 ``load_fused_baseline`` 加载的一致），对输出正类概率再做一次
+    ``apply_isotonic`` 并重组 ``[pos, 1-pos]``。缺省无校准器行为不变。
     """
     p_laya = np.asarray(probs_laya, dtype=np.float64)
     if p_laya.ndim != 2 or p_laya.shape[-1] != 2:
@@ -275,5 +322,9 @@ def fuse_probs(
         # apply_temperature 期望 logits：概率先取 log（clip 防 -inf），
         # softmax(log(p)/T) 即 p^(1/T) 归一化，T<1 时提高置信度。
         log_pair = np.log(np.clip(pair, _LOG_PROB_EPS, None))
-        return apply_temperature(log_pair, config.temperature)
+        pair = apply_temperature(log_pair, config.temperature)
+    if calibrator is not None:
+        # isotonic 在全部融合/温度缩放之后应用；空评论回退同样经过此路径
+        pos = apply_isotonic(calibrator, pair[:, 0])
+        pair = np.stack([pos, 1.0 - pos], axis=-1)
     return pair

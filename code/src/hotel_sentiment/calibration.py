@@ -1,10 +1,11 @@
-"""温度缩放概率校准（在验证集上拟合，不用测试集）。"""
+"""温度缩放与保序回归概率校准（在验证集上拟合，不用测试集）。"""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
+import joblib
 import numpy as np
 import torch
 
@@ -170,3 +171,81 @@ def save_temperature(temperature: float, path: str | Path) -> None:
 def load_temperature(path: str | Path) -> float:
     with open(path, encoding="utf-8") as f:
         return float(json.load(f)["temperature"])
+
+
+# ---------------------------------------------------------------- isotonic 校准
+
+
+def _validate_prob_labels(prob_positive, labels) -> tuple[np.ndarray, np.ndarray]:
+    p = np.asarray(prob_positive, dtype=np.float64).ravel()
+    y = np.asarray(labels).ravel()
+    if p.size == 0 or p.shape != y.shape:
+        raise ValueError(
+            f"prob_positive/labels 形状不匹配或为空: {p.shape} vs {y.shape}"
+        )
+    if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
+        raise ValueError("prob_positive 必须位于 [0, 1]")
+    if not np.all(np.isin(y, (0, 1))):
+        raise ValueError(f"labels 只能为 0/1，发现: {sorted(set(y.tolist()))}")
+    return p, y.astype(int)
+
+
+def fit_isotonic(prob_positive, labels):
+    """在 (prob_positive, labels) 上拟合保序回归校准器。
+
+    固定 ``out_of_bounds="clip"``（训练范围外的概率截断到端点拟合值）、
+    ``y_min=0, y_max=1``；只能在 validation 上拟合，禁止接触 test。
+    """
+    from sklearn.isotonic import IsotonicRegression
+
+    p, y = _validate_prob_labels(prob_positive, labels)
+    model = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
+    model.fit(p, y)
+    return model
+
+
+def apply_isotonic(model, prob_positive) -> np.ndarray:
+    """用已拟合的 isotonic 校准器变换正类概率，返回 clip 到 [0,1] 的数组。"""
+    p = np.asarray(prob_positive, dtype=np.float64).ravel()
+    if p.size == 0:
+        raise ValueError("prob_positive 为空")
+    if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
+        raise ValueError("prob_positive 必须位于 [0, 1]")
+    out = np.asarray(model.predict(p), dtype=np.float64)
+    return np.clip(out, 0.0, 1.0)
+
+
+def isotonic_oof_probs(
+    prob_positive, labels, n_splits: int = 5, seed: int = 42
+) -> np.ndarray:
+    """分层 K 折 OOF isotonic 校准概率（每折只用其余折拟合，不用 test）。
+
+    返回与输入等长的 OOF 校准概率；每类样本数必须 >= n_splits。
+    """
+    from sklearn.model_selection import StratifiedKFold
+
+    p, y = _validate_prob_labels(prob_positive, labels)
+    if isinstance(n_splits, bool) or n_splits < 2:
+        raise ValueError(f"n_splits 必须 >= 2，得到 {n_splits!r}")
+    counts = np.bincount(y, minlength=2)
+    if int(counts.min()) < n_splits:
+        raise ValueError(f"每类样本数 {counts.tolist()} 不足以做分层 {n_splits} 折 OOF")
+    oof = np.full(p.shape, np.nan, dtype=np.float64)
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    for train_idx, held_idx in skf.split(p.reshape(-1, 1), y):
+        model = fit_isotonic(p[train_idx], y[train_idx])
+        oof[held_idx] = apply_isotonic(model, p[held_idx])
+    if np.isnan(oof).any():
+        raise RuntimeError("OOF 校准存在未覆盖样本")
+    return oof
+
+
+def save_isotonic(model, path: str | Path) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(model, path)
+    return path
+
+
+def load_isotonic(path: str | Path):
+    return joblib.load(path)

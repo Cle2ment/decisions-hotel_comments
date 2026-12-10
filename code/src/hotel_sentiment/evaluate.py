@@ -171,6 +171,7 @@ def evaluate_rows(
                 np.array([[prob, 1.0 - prob]], dtype=np.float64),
                 baseline_prob_positive(fusion.pipeline, [review]),
                 fusion.config,
+                calibrator=fusion.calibrator,
             )
             prob = float(fused[0, 0])
         if is_cuda:
@@ -235,6 +236,7 @@ def evaluate_split(
             np.full((int(mask.sum()), 2), FALLBACK_PROB_POSITIVE, dtype=np.float64),
             baseline_prob_positive(fusion.pipeline, fallback_reviews),
             fusion.config,
+            calibrator=fusion.calibrator,
         )[:, 0]
     rows = [
         build_row(rid, rev, lab, p, ms, threshold=decision_threshold)
@@ -257,8 +259,8 @@ def evaluate_split(
         )
     if fusion is not None:
         latency_scope = (
-            "fusion：耗时包含 Laya 前向与 baseline 概率计算；"
-            "空行回退按同一权重融合（latency=0）；"
+            "fusion：耗时包含 Laya 前向、baseline 概率计算与可选校准；"
+            "空行回退按同一权重融合并校准（latency=0）；"
         ) + latency_scope
     metrics["metadata"] = {
         "split": split_name,

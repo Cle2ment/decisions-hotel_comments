@@ -1,0 +1,114 @@
+"""在 validation 逐条预测上拟合 isotonic 概率校准器（分层 5 折 OOF 评估）。
+
+用法:
+    uv run python scripts/fit_isotonic_calibrator.py \
+        --predictions artifacts/final/laya_gated/validation_predictions.csv \
+        --out-dir artifacts/final/isotonic
+
+输入为 evaluate 写出的逐条预测 CSV（需含 ``label`` 与 ``prob_positive`` 列）。
+流程：分层 5 折 OOF 记录校准前/后 Accuracy / Macro-F1 / 两类召回率 / ECE，
+随后在全部 validation 上拟合最终校准器并保存：
+
+- ``<out-dir>/isotonic.joblib``：IsotonicRegression(out_of_bounds='clip', y_min=0, y_max=1)
+- ``<out-dir>/metrics.json``：OOF 校准前/后指标与配置
+- ``<out-dir>/config.json``：拟合配置（输入、折数、种子、拟合范围）
+
+禁止在 test 预测上运行：输入文件名（主名）含 "test" 直接拒绝。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--predictions",
+        required=True,
+        help="validation 逐条预测 CSV（含 label,prob_positive 列）",
+    )
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    pred_path = Path(args.predictions)
+    if "test" in pred_path.stem.lower():
+        print(
+            f"拒绝在疑似 test 预测上拟合校准器（文件名含 'test'）: {pred_path}",
+            file=sys.stderr,
+        )
+        return 2
+    if not pred_path.exists():
+        print(f"预测文件不存在: {pred_path}", file=sys.stderr)
+        return 2
+
+    import pandas as pd
+
+    from hotel_sentiment.calibration import (
+        fit_isotonic,
+        isotonic_oof_probs,
+        save_isotonic,
+    )
+    from hotel_sentiment.metrics import compute_metrics
+
+    df = pd.read_csv(pred_path)
+    missing = {"label", "prob_positive"} - set(df.columns)
+    if missing:
+        print(f"{pred_path} 缺少列 {sorted(missing)}", file=sys.stderr)
+        return 2
+    labels = df["label"].astype(int).tolist()
+    probs = df["prob_positive"].astype(float).to_numpy()
+
+    oof = isotonic_oof_probs(probs, labels, n_splits=args.folds, seed=args.seed)
+    raw_metrics = compute_metrics(labels, probs)
+    oof_metrics = compute_metrics(labels, oof)
+
+    model = fit_isotonic(probs, labels)  # 最终在全部 validation 上拟合
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_path = save_isotonic(model, out_dir / "isotonic.joblib")
+
+    config = {
+        "method": "isotonic",
+        "sklearn_params": {"out_of_bounds": "clip", "y_min": 0.0, "y_max": 1.0},
+        "predictions_csv": str(pred_path),
+        "n_samples": len(df),
+        "folds": args.folds,
+        "seed": args.seed,
+        "fit_scope": "full_validation（OOF 仅用于评估；最终模型用全部 validation 拟合）",
+    }
+    with open(out_dir / "config.json", "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    metrics = {
+        "config": config,
+        "oof_raw": raw_metrics,
+        "oof_calibrated": oof_metrics,
+        "artifacts": {"model": str(model_path)},
+    }
+    with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
+        json.dump(metrics, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+    print(
+        f"[oof-raw] acc={raw_metrics['accuracy']:.4f} "
+        f"macro_f1={raw_metrics['macro_f1']:.4f} ece={raw_metrics['ece']:.4f}"
+    )
+    print(
+        f"[oof-isotonic] acc={oof_metrics['accuracy']:.4f} "
+        f"macro_f1={oof_metrics['macro_f1']:.4f} ece={oof_metrics['ece']:.4f}"
+    )
+    print(f"model={model_path}")
+    print("FIT ISOTONIC OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

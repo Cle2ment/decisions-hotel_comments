@@ -485,6 +485,7 @@ def predict_with_fallback_timed(
                 batch_probs,
                 baseline_prob_positive(fusion.pipeline, chunk),
                 fusion.config,
+                calibrator=fusion.calibrator,
             )
         if is_cuda:
             torch.cuda.synchronize()
@@ -498,6 +499,7 @@ def predict_with_fallback_timed(
             np.full((int(mask.sum()), 2), FALLBACK_PROB_POSITIVE, dtype=np.float64),
             baseline_prob_positive(fusion.pipeline, fallback_reviews),
             fusion.config,
+            calibrator=fusion.calibrator,
         )
     preds = predict_labels(probs[:, 0], threshold)
     return probs, preds, mask, latencies
@@ -597,8 +599,8 @@ def predict_csv(
         )
     if fusion is not None:
         latency_scope = (
-            "fusion：耗时包含 Laya 前向与 baseline 概率计算；"
-            "空行回退按同一权重融合（latency=0）；"
+            "fusion：耗时包含 Laya 前向、baseline 概率计算与可选校准；"
+            "空行回退按同一权重融合并校准（latency=0）；"
         ) + latency_scope
     return {
         "rows": len(out),

@@ -253,3 +253,81 @@ def test_enable_tf32_sets_flags_explicitly():
         torch.set_float32_matmul_precision(old_precision)
         torch.backends.cuda.matmul.allow_tf32 = old_matmul
         torch.backends.cudnn.allow_tf32 = old_cudnn
+
+
+# ---------------------------------------------------------------- predict 路径 isotonic 校准
+
+
+class _StubBaselinePipeline:
+    """假 baseline pipeline：predict_proba 返回固定正类概率。"""
+
+    def __init__(self, prob: float = 0.3):
+        self.prob = float(prob)
+        self.classes_ = [0, 1]
+
+    def predict_proba(self, texts):
+        return np.tile([1.0 - self.prob, self.prob], (len(list(texts)), 1))
+
+
+class _CountingCalibrator:
+    """假校准器：恒等映射并记录调用次数（接口与 IsotonicRegression 一致）。"""
+
+    def __init__(self):
+        self.calls = 0
+
+    def predict(self, p):
+        self.calls += 1
+        return np.asarray(p, dtype=np.float64)
+
+
+def test_predict_timed_calibration_runs_per_row_and_on_fallback():
+    """predict 路径：batch=1 时每条各校准一次（计时段内），空回退同样校准。"""
+    from hotel_sentiment.fusion import FusedBaseline, FusionConfig
+    from hotel_sentiment.predict import predict_with_fallback_timed
+
+    calibrator = _CountingCalibrator()
+    fusion = FusedBaseline(
+        config=FusionConfig(
+            method="weighted_probability",
+            laya_weight=0.9,
+            baseline_weight=0.1,
+            baseline_model="stub.joblib",
+            calibration_method="isotonic",
+            calibration_model="stub_iso.joblib",
+        ),
+        pipeline=_StubBaselinePipeline(),
+        calibrator=calibrator,
+    )
+    agent = _WarmupFakeAgent()
+    probs, _, mask, latencies = predict_with_fallback_timed(
+        agent, ["好", "", "差"], 1.0, 192, 512, fusion=fusion
+    )
+    assert mask.tolist() == [False, True, False]
+    # 2 条非空（batch=1 逐条）+ 1 组空回退 = 3 次校准调用
+    assert calibrator.calls == 3
+    # 恒等校准器：概率与未校准的加权融合结果一致
+    z = np.array([3.0, -3.0])
+    p_high = float(np.exp(z - z.max())[0] / np.exp(z - z.max()).sum())
+    np.testing.assert_allclose(
+        probs[[0, 2], 0], [0.9 * p_high + 0.1 * 0.3] * 2, rtol=1e-9
+    )
+    assert probs[1, 0] == pytest.approx(0.9 * 0.5 + 0.1 * 0.3, rel=1e-12)
+    assert latencies[1] == 0.0
+    assert all(ms > 0 for ms in latencies[[0, 2]])
+
+
+def test_predict_timed_default_without_fusion_unchanged():
+    """默认（无 fusion/校准器）：概率与回退口径与既有行为逐位一致。"""
+    from hotel_sentiment.predict import predict_with_fallback_timed
+
+    agent = _WarmupFakeAgent()
+    probs, preds, mask, _ = predict_with_fallback_timed(
+        agent, ["好", ""], 1.0, 192, 512
+    )
+    assert mask.tolist() == [False, True]
+    # 假模型 logits [3,-3] → P_HIGH
+    z = np.array([3.0, -3.0])
+    p_high = float(np.exp(z - z.max())[0] / np.exp(z - z.max()).sum())
+    np.testing.assert_allclose(probs[0, 0], p_high, rtol=1e-9)
+    assert probs[1].tolist() == [0.5, 0.5]
+    np.testing.assert_array_equal(preds, [1, 1])
