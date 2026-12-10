@@ -205,11 +205,12 @@ def fit_isotonic(prob_positive, labels):
 
 
 def apply_isotonic(model, prob_positive) -> np.ndarray:
-    """用已拟合的 isotonic 校准器变换正类概率，返回 clip 到 [0,1] 的数组。
+    """用已拟合的概率校准器变换正类概率，返回 clip 到 [0,1] 的数组。
 
-    ``model`` 可以是单个 IsotonicRegression，也可以是模型列表/元组
-    （bagging）：列表时逐模型 predict 后取均值再 clip，降低单模型方差。
-    空列表或非法类型明确报错。
+    ``model`` 可以是任何带 ``predict`` 方法的已拟合校准器（单个
+    IsotonicRegression、``HistogramCalibrator`` 等），也可以是这类模型的
+    列表/元组（bagging）：列表时逐模型 predict 后取均值再 clip，降低单模型
+    方差。空列表或非法类型明确报错。对 isotonic 模型行为与既有版本一致。
     """
     p = np.asarray(prob_positive, dtype=np.float64).ravel()
     if p.size == 0:
@@ -348,6 +349,99 @@ def fit_isotonic_repeated(
             )
         )
     return models
+
+
+# ---------------------------------------------------------------- histogram 分箱校准
+
+
+class HistogramCalibrator:
+    """等宽直方图分箱校准器（Histogram Binning），与等宽箱 ECE 口径直接对齐。
+
+    ``fit`` 用固定 [0,1] 等宽 ``n_bins`` 分箱（与
+    ``metrics.expected_calibration_error`` 同一 bin 索引公式，``p=1`` 落最后
+    一箱），每箱校准率为平滑后的正类率::
+
+        rate_b = (pos_b + alpha * global_rate) / (count_b + alpha)
+
+    空箱直接使用全局正类率；``alpha=0`` 时退化为各箱经验正类率（空箱仍为
+    全局率）。``predict`` 按 p 所在 bin 返回校准率并 clip 到 [0,1]。
+    接口与 IsotonicRegression 一致（``fit``/``predict``），可复用
+    ``save_isotonic``/``load_isotonic``/``apply_isotonic``。
+    只能在 validation 上拟合，禁止接触 test。
+    """
+
+    def __init__(self, n_bins: int = 15, alpha: float = 1.0):
+        if isinstance(n_bins, bool) or not isinstance(n_bins, (int, np.integer)):
+            raise TypeError(f"n_bins 必须为整数，得到 {n_bins!r}")
+        if n_bins < 1:
+            raise ValueError(f"n_bins 必须 >= 1，得到 {n_bins}")
+        if isinstance(alpha, bool) or not isinstance(
+            alpha, (int, float, np.integer, np.floating)
+        ):
+            raise TypeError(f"alpha 必须为数值，得到 {alpha!r}")
+        if not np.isfinite(alpha) or alpha < 0:
+            raise ValueError(f"alpha 必须为有限非负数，得到 {alpha}")
+        self.n_bins = int(n_bins)
+        self.alpha = float(alpha)
+        self.bin_rates_: np.ndarray | None = None
+        self.global_rate_: float | None = None
+
+    def _bin_index(self, p: np.ndarray) -> np.ndarray:
+        """与 metrics.expected_calibration_error 相同的等宽 bin 索引（p=1 落末箱）。"""
+        return np.minimum((p * self.n_bins).astype(int), self.n_bins - 1)
+
+    def fit(self, prob_positive, labels) -> HistogramCalibrator:
+        p, y = _validate_prob_labels(prob_positive, labels)
+        global_rate = float(y.mean())
+        idx = self._bin_index(p)
+        rates = np.full(self.n_bins, global_rate, dtype=np.float64)
+        for b in range(self.n_bins):
+            mask = idx == b
+            count = int(mask.sum())
+            if count > 0:
+                rates[b] = (float(y[mask].sum()) + self.alpha * global_rate) / (
+                    count + self.alpha
+                )
+        self.bin_rates_ = np.clip(rates, 0.0, 1.0)
+        self.global_rate_ = global_rate
+        return self
+
+    def predict(self, prob_positive) -> np.ndarray:
+        if self.bin_rates_ is None:
+            raise ValueError("HistogramCalibrator 尚未 fit，无法 predict")
+        p = np.asarray(prob_positive, dtype=np.float64).ravel()
+        if p.size == 0:
+            raise ValueError("prob_positive 为空")
+        if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
+            raise ValueError("prob_positive 必须位于 [0, 1]")
+        return np.clip(self.bin_rates_[self._bin_index(p)], 0.0, 1.0)
+
+
+def histogram_oof_probs(
+    prob_positive,
+    labels,
+    n_splits: int = 5,
+    seed: int = 42,
+    alpha: float = 1.0,
+    n_bins: int = 15,
+) -> np.ndarray:
+    """分层 K 折 OOF histogram 校准概率（与 isotonic OOF 同一折划分与校验）。
+
+    每折只用其余折拟合 ``HistogramCalibrator(n_bins, alpha)``；返回与输入
+    等长的 OOF 校准概率，每类样本数必须 >= n_splits。禁止接触 test。
+    """
+    p, y = _validate_prob_labels(prob_positive, labels)
+    oof = np.full(p.shape, np.nan, dtype=np.float64)
+    for train_idx, held_idx in _stratified_kfold(y, n_splits, seed).split(
+        p.reshape(-1, 1), y
+    ):
+        model = HistogramCalibrator(n_bins=n_bins, alpha=alpha).fit(
+            p[train_idx], y[train_idx]
+        )
+        oof[held_idx] = apply_isotonic(model, p[held_idx])
+    if np.isnan(oof).any():
+        raise RuntimeError("OOF 校准存在未覆盖样本")
+    return oof
 
 
 def save_isotonic(model, path: str | Path) -> Path:

@@ -12,10 +12,12 @@ import pandas as pd
 import pytest
 
 from hotel_sentiment.calibration import (
+    HistogramCalibrator,
     apply_isotonic,
     fit_isotonic,
     fit_isotonic_bagged,
     fit_isotonic_repeated,
+    histogram_oof_probs,
     isotonic_oof_probs,
     isotonic_oof_probs_repeated,
     load_isotonic,
@@ -281,6 +283,175 @@ def test_isotonic_oof_probs_repeated_per_repeat_matches_single():
     assert not np.array_equal(oofs[0], oofs[1])
 
 
+# ---------------------------------------------------------------- histogram 分箱校准
+
+
+def test_histogram_fit_predict_matches_manual_rates():
+    """每箱校准率 = (正类数 + alpha*全局率)/(样本数 + alpha)；空箱用全局率。"""
+    probs = np.array([0.05, 0.10, 0.20, 0.55, 0.60, 0.95])
+    labels = np.array([0, 0, 1, 1, 0, 1])
+    alpha = 1.0
+    model = HistogramCalibrator(n_bins=10, alpha=alpha).fit(probs, labels)
+    global_rate = labels.mean()
+    # bin0: [0.0,0.1) → 0.05,0.10? 0.10*10=1.0 → bin1；bin0 只有 0.05
+    # bin1: 0.10；bin2: 0.20；bin5: 0.55,0.60? 0.60*10=6.0 → bin6；bin9: 0.95
+    assert model.global_rate_ == pytest.approx(global_rate, abs=1e-12)
+    rates = model.bin_rates_
+    assert rates is not None and rates.shape == (10,)
+    # bin0: 1 样本 0 正类
+    assert rates[0] == pytest.approx((0 + alpha * global_rate) / (1 + alpha))
+    # bin1: 1 样本 0 正类
+    assert rates[1] == pytest.approx((0 + alpha * global_rate) / (1 + alpha))
+    # bin2: 1 样本 1 正类
+    assert rates[2] == pytest.approx((1 + alpha * global_rate) / (1 + alpha))
+    # bin5: 1 样本 1 正类
+    assert rates[5] == pytest.approx((1 + alpha * global_rate) / (1 + alpha))
+    # bin6: 1 样本 0 正类
+    assert rates[6] == pytest.approx((0 + alpha * global_rate) / (1 + alpha))
+    # bin9: 1 样本 1 正类
+    assert rates[9] == pytest.approx((1 + alpha * global_rate) / (1 + alpha))
+    # 空箱（bin3/4/7/8）= 全局率
+    for b in (3, 4, 7, 8):
+        assert rates[b] == pytest.approx(global_rate, abs=1e-12)
+    # predict 按所在 bin 返回校准率
+    out = model.predict([0.02, 0.25, 0.99])
+    np.testing.assert_allclose(out, [rates[0], rates[2], rates[9]], rtol=1e-12)
+
+
+def test_histogram_bin_boundary_and_p1_in_last_bin():
+    """bin 索引与 metrics ECE 同公式；p=0 落首箱，p=1 落最后一箱。"""
+    probs = np.array([0.0, 0.5, 1.0])
+    labels = np.array([0, 1, 1])
+    model = HistogramCalibrator(n_bins=15, alpha=0.0).fit(probs, labels)
+    rates = model.bin_rates_
+    assert rates is not None
+    out = model.predict([0.0, 1.0])
+    assert out[0] == pytest.approx(rates[0], abs=1e-12)
+    assert out[1] == pytest.approx(rates[14], abs=1e-12)  # p=1 落最后一箱
+    # alpha=0：非空箱即经验正类率
+    assert rates[0] == pytest.approx(0.0, abs=1e-12)
+    assert rates[7] == pytest.approx(1.0, abs=1e-12)  # 0.5*15=7.5 → bin7
+    assert rates[14] == pytest.approx(1.0, abs=1e-12)
+    # 与 metrics 的 bin 公式一致
+    grid = np.linspace(0.0, 1.0, 31)
+    expected_idx = np.minimum((grid * 15).astype(int), 14)
+    np.testing.assert_array_equal(model._bin_index(grid), expected_idx)
+
+
+def test_histogram_alpha_smoothing_pulls_toward_global_rate():
+    """alpha 越大，箱率越靠近全局正类率；alpha=0 为经验率。"""
+    probs = np.array([0.1] * 4 + [0.9] * 4)
+    labels = np.array([1, 1, 1, 0, 0, 0, 0, 1])  # 全局 0.5；bin1: 3/4，bin9: 1/4
+    m0 = HistogramCalibrator(n_bins=10, alpha=0.0).fit(probs, labels)
+    m1 = HistogramCalibrator(n_bins=10, alpha=1.0).fit(probs, labels)
+    m5 = HistogramCalibrator(n_bins=10, alpha=5.0).fit(probs, labels)
+    r0, r1, r5 = m0.bin_rates_, m1.bin_rates_, m5.bin_rates_
+    assert r0 is not None and r1 is not None and r5 is not None
+    assert r0[1] == pytest.approx(0.75, abs=1e-12)
+    assert r1[1] == pytest.approx((3 + 0.5) / 5, abs=1e-12)
+    assert r5[1] == pytest.approx((3 + 2.5) / 9, abs=1e-12)
+    # 单调靠近全局率 0.5
+    assert 0.5 < r5[1] < r1[1] < r0[1]
+
+
+def test_histogram_output_clipped_and_apply_isotonic_compatible():
+    """输出 clip 到 [0,1]；apply_isotonic 直接兼容单模型与混合列表。"""
+    probs, labels = sample_data(n_per_class=8)
+    hist = HistogramCalibrator(n_bins=5, alpha=1.0).fit(probs, labels)
+    grid = np.linspace(0.0, 1.0, 21)
+    out = apply_isotonic(hist, grid)
+    np.testing.assert_allclose(out, np.clip(hist.predict(grid), 0.0, 1.0), rtol=1e-12)
+    assert np.all((0.0 <= out) & (out <= 1.0))
+    # 与 isotonic 混合成列表：逐模型均值
+    iso = fit_isotonic(probs, labels)
+    mixed = apply_isotonic([iso, hist], grid)
+    expected = np.clip(
+        (np.asarray(iso.predict(grid)) + hist.predict(grid)) / 2.0, 0.0, 1.0
+    )
+    np.testing.assert_allclose(mixed, expected, rtol=1e-12)
+
+
+def test_histogram_save_load_roundtrip(tmp_path):
+    probs, labels = sample_data(n_per_class=8)
+    model = HistogramCalibrator(n_bins=7, alpha=2.0).fit(probs, labels)
+    path = save_isotonic(model, tmp_path / "histogram.joblib")
+    loaded = load_isotonic(path)
+    assert isinstance(loaded, HistogramCalibrator)
+    assert loaded.n_bins == 7 and loaded.alpha == pytest.approx(2.0)
+    grid = np.linspace(0.0, 1.0, 11)
+    np.testing.assert_allclose(loaded.predict(grid), model.predict(grid), rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "kwargs, exc, match",
+    [
+        ({"n_bins": 0}, ValueError, "n_bins"),
+        ({"n_bins": -3}, ValueError, "n_bins"),
+        ({"n_bins": True}, TypeError, "n_bins"),
+        ({"n_bins": 2.5}, TypeError, "n_bins"),
+        ({"alpha": -0.1}, ValueError, "alpha"),
+        ({"alpha": float("nan")}, ValueError, "alpha"),
+        ({"alpha": float("inf")}, ValueError, "alpha"),
+        ({"alpha": True}, TypeError, "alpha"),
+        ({"alpha": "1"}, TypeError, "alpha"),
+    ],
+)
+def test_histogram_rejects_bad_params(kwargs, exc, match):
+    with pytest.raises(exc, match=match):
+        HistogramCalibrator(**kwargs)
+
+
+def test_histogram_predict_rejects_unfitted_and_invalid():
+    with pytest.raises(ValueError, match="尚未 fit"):
+        HistogramCalibrator().predict([0.5])
+    model = HistogramCalibrator().fit([0.2, 0.8], [0, 1])
+    with pytest.raises(ValueError, match="为空"):
+        model.predict([])
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        model.predict([1.2])
+
+
+def test_histogram_oof_probs_shape_determinism_and_ece_reduction():
+    """OOF：形状/范围/确定性；错校准数据上 ECE 严格下降。"""
+    from hotel_sentiment.metrics import expected_calibration_error
+
+    probs, labels = sample_data(n_per_class=8)
+    oof1 = histogram_oof_probs(probs, labels, n_splits=4, seed=42, alpha=1.0)
+    oof2 = histogram_oof_probs(probs, labels, n_splits=4, seed=42, alpha=1.0)
+    assert oof1.shape == probs.shape
+    assert np.all((0.0 <= oof1) & (oof1 <= 1.0))
+    assert not np.isnan(oof1).any()
+    np.testing.assert_array_equal(oof1, oof2)
+    # 与相同 StratifiedKFold 手动逐折拟合的参考实现完全一致
+    from sklearn.model_selection import StratifiedKFold
+
+    skf = StratifiedKFold(n_splits=4, shuffle=True, random_state=42)
+    ref = np.full(probs.shape, np.nan)
+    for train_idx, held_idx in skf.split(probs.reshape(-1, 1), labels):
+        m = HistogramCalibrator(n_bins=15, alpha=1.0).fit(
+            probs[train_idx], labels[train_idx]
+        )
+        ref[held_idx] = m.predict(probs[held_idx])
+    np.testing.assert_allclose(oof1, ref, rtol=1e-12)
+    # 两组确定性错校准数据：OOF 后 ECE 严格下降
+    probs2 = np.array([0.75] * 10 + [0.45] * 10)
+    labels2 = np.array([1] * 10 + [0] * 10)
+    oof = histogram_oof_probs(probs2, labels2, n_splits=2, seed=0, alpha=1.0)
+    assert expected_calibration_error(labels2, oof) < expected_calibration_error(
+        labels2, probs2
+    )
+
+
+def test_histogram_oof_probs_rejects_bad_folds_and_class_count():
+    probs, labels = sample_data()
+    with pytest.raises(ValueError, match="n_splits"):
+        histogram_oof_probs(probs, labels, n_splits=1)
+    probs2 = np.linspace(0.1, 0.9, 7)
+    labels2 = [1, 1, 1, 0, 0, 0, 0]  # 正类只有 3 条 < 5 折
+    with pytest.raises(ValueError, match="分层"):
+        histogram_oof_probs(probs2, labels2, n_splits=5)
+
+
 # ---------------------------------------------------------------- fit 脚本
 
 
@@ -404,6 +575,8 @@ def test_fit_script_default_repeats_one_unchanged(tmp_path):
     assert config["repeats"] == 1
     assert config["seed"] == 42
     assert config["seeds"] == [42]
+    assert config["method"] == "isotonic"
+    assert "n_bins" not in config and "alpha" not in config  # 默认无 histogram 键
     metrics = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
     assert "oof_calibrated" in metrics
     assert "oof_calibrated_repeats" not in metrics
@@ -512,6 +685,101 @@ def test_fit_script_rejects_bad_repeats(tmp_path):
     assert result.returncode == 2
     assert "repeats" in result.stderr
     assert not (tmp_path / "o").exists()
+
+
+def test_fit_script_histogram_writes_model_metrics_and_config(tmp_path):
+    """--method histogram：保存 histogram.joblib，config 记录 method/n_bins/alpha。"""
+    from hotel_sentiment.metrics import compute_metrics
+
+    pred_csv = write_predictions_csv(tmp_path)
+    out_dir = tmp_path / "out_hist"
+    result = run_script(
+        "--predictions",
+        str(pred_csv),
+        "--out-dir",
+        str(out_dir),
+        "--folds",
+        "4",
+        "--method",
+        "histogram",
+        "--n-bins",
+        "10",
+        "--alpha",
+        "0.5",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "FIT ISOTONIC OK" in result.stdout
+    assert "[oof-histogram]" in result.stdout
+
+    model_path = out_dir / "histogram.joblib"
+    assert model_path.exists()
+    assert not (out_dir / "isotonic.joblib").exists()  # histogram 不产 isotonic 文件
+    model = load_isotonic(model_path)
+    assert isinstance(model, HistogramCalibrator)
+    assert model.n_bins == 10 and model.alpha == pytest.approx(0.5)
+    grid = np.linspace(0.0, 1.0, 11)
+    out = apply_isotonic(model, grid)  # 直接可用于推理路径
+    assert np.all((0.0 <= out) & (out <= 1.0))
+
+    config = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert config["method"] == "histogram"
+    assert config["n_bins"] == 10
+    assert config["alpha"] == pytest.approx(0.5)
+    assert config["folds"] == 4
+    assert config["repeats"] == 1
+    assert "sklearn_params" not in config  # histogram 无 isotonic 参数
+
+    metrics = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+    for section in ("oof_raw", "oof_calibrated"):
+        for key in ("accuracy", "macro_f1", "ece"):
+            assert key in metrics[section]
+    assert metrics["artifacts"]["model"].endswith("histogram.joblib")
+    # OOF 指标与库函数同口径复算一致
+    probs, labels = sample_data(n_per_class=8)
+    ref_oof = histogram_oof_probs(
+        probs, labels, n_splits=4, seed=42, alpha=0.5, n_bins=10
+    )
+    ref = compute_metrics(labels, ref_oof)
+    assert metrics["oof_calibrated"]["ece"] == pytest.approx(ref["ece"], abs=1e-12)
+    assert metrics["oof_calibrated"]["macro_f1"] == pytest.approx(
+        ref["macro_f1"], abs=1e-12
+    )
+
+
+def test_fit_script_histogram_rejects_test_path_and_bad_args(tmp_path):
+    """histogram 模式：test 文件名拒绝；与 --bagged/--repeats>1 及非法参数拒绝。"""
+    pred_csv = write_predictions_csv(tmp_path, name="test_predictions.csv")
+    result = run_script(
+        "--predictions",
+        str(pred_csv),
+        "--out-dir",
+        str(tmp_path / "o"),
+        "--method",
+        "histogram",
+    )
+    assert result.returncode == 2
+    assert "test" in result.stderr
+    assert not (tmp_path / "o").exists()
+
+    ok_csv = write_predictions_csv(tmp_path)
+    for extra in (
+        ["--bagged"],
+        ["--repeats", "2"],
+        ["--n-bins", "0"],
+        ["--alpha", "-1"],
+    ):
+        out_dir = tmp_path / ("o_" + "_".join(a.strip("-") for a in extra))
+        result = run_script(
+            "--predictions",
+            str(ok_csv),
+            "--out-dir",
+            str(out_dir),
+            "--method",
+            "histogram",
+            *extra,
+        )
+        assert result.returncode == 2, (extra, result.stderr)
+        assert not out_dir.exists()
 
 
 def test_fit_script_rejects_test_path(tmp_path):

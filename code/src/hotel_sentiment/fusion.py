@@ -34,10 +34,11 @@ run config 可选 ``fusion`` 字段（缺省 = 不融合，行为与既有口径
 - 可选 ``temperature``（有限正数）：对融合后的 ``[p, 1-p]`` 先取 log
   （clip 到 1e-12）得到 log 概率，再调用 ``calibration.apply_temperature``
   做最终校准（等价于 ``p^(1/T)`` 归一化）；缺省不改变融合概率；
-- 可选 isotonic 概率校准：``calibration_method="isotonic"`` +
-  ``calibration_model``（路径解析与 ``baseline_model`` 一致）指定 validation
-  上拟合的保序回归校准器；在每次 ``fuse_probs`` 输出（含可选温度缩放）后
-  应用，空评论回退同样校准；缺省无校准器行为不变；
+- 可选概率校准：``calibration_method="isotonic"``（保序回归）或
+  ``"histogram"``（等宽分箱）+ ``calibration_model``（路径解析与
+  ``baseline_model`` 一致）指定 validation 上拟合的校准器；在每次
+  ``fuse_probs`` 输出（含可选温度缩放）后应用，空评论回退同样校准；
+  缺省无校准器行为不变；
 - ``baseline_model`` 相对路径基于仓库根解析，不硬编码本机绝对路径；
 - fusion 存在时推理耗时必须包含 baseline 概率计算与校准（调用方在计时段内调用）。
 """
@@ -66,9 +67,10 @@ FUSION_METHODS = (
     FUSION_METHOD_CONFIDENCE_FALLBACK,
 )
 
-#: 可选的融合后概率校准方法（目前仅 isotonic）。
+#: 可选的融合后概率校准方法（isotonic 保序回归 / histogram 等宽分箱）。
 CALIBRATION_METHOD_ISOTONIC = "isotonic"
-CALIBRATION_METHODS = (CALIBRATION_METHOD_ISOTONIC,)
+CALIBRATION_METHOD_HISTOGRAM = "histogram"
+CALIBRATION_METHODS = (CALIBRATION_METHOD_ISOTONIC, CALIBRATION_METHOD_HISTOGRAM)
 
 #: fusion 配置允许的键（其余键报错，防止拼写漂移静默生效）。
 FUSION_ALLOWED_KEYS = (
@@ -103,7 +105,7 @@ class FusionConfig:
     baseline_model: str  # 配置原样路径（metadata 记录用）
     temperature: float | None = None
     confidence_threshold: float | None = None
-    calibration_method: str | None = None  # 目前仅 "isotonic"
+    calibration_method: str | None = None  # "isotonic" 或 "histogram"
     calibration_model: str | None = None  # 校准器路径（metadata 记录用）
 
 
@@ -245,12 +247,13 @@ def load_fused_baseline(
     if config is None:
         return None
     calibrator = None
-    if config.calibration_method == CALIBRATION_METHOD_ISOTONIC:
+    if config.calibration_method is not None:
         if config.calibration_model is None:  # 校验已保证，防御式收窄类型
-            raise ValueError("isotonic 校准缺少 calibration_model")
+            raise ValueError(f"{config.calibration_method} 校准缺少 calibration_model")
         calib_path = resolve_baseline_path(config.calibration_model, repo_root)
         if not calib_path.exists():
             raise FileNotFoundError(f"fusion.calibration_model 不存在: {calib_path}")
+        # joblib 反序列化：isotonic 与 histogram 校准器同一加载路径
         calibrator = load_isotonic(calib_path)
     return FusedBaseline(
         config=config,
@@ -295,9 +298,9 @@ def fuse_probs(
 
     配置含 ``temperature`` 时先对 ``[p, 1-p]`` 取 log（clip 到 1e-12）
     再套用 ``calibration.apply_temperature``（该函数期望 logits，直接传
-    概率会把分布错误地压向 0.5）；随后若给出 ``calibrator``（isotonic，
-    与 ``load_fused_baseline`` 加载的一致），对输出正类概率再做一次
-    ``apply_isotonic`` 并重组 ``[pos, 1-pos]``。缺省无校准器行为不变。
+    概率会把分布错误地压向 0.5）；随后若给出 ``calibrator``（isotonic 或
+    histogram，与 ``load_fused_baseline`` 加载的一致），对输出正类概率再做
+    一次 ``apply_isotonic`` 并重组 ``[pos, 1-pos]``。缺省无校准器行为不变。
     """
     p_laya = np.asarray(probs_laya, dtype=np.float64)
     if p_laya.ndim != 2 or p_laya.shape[-1] != 2:
@@ -324,7 +327,7 @@ def fuse_probs(
         log_pair = np.log(np.clip(pair, _LOG_PROB_EPS, None))
         pair = apply_temperature(log_pair, config.temperature)
     if calibrator is not None:
-        # isotonic 在全部融合/温度缩放之后应用；空评论回退同样经过此路径
+        # 校准器在全部融合/温度缩放之后应用；空评论回退同样经过此路径
         pos = apply_isotonic(calibrator, pair[:, 0])
         pair = np.stack([pos, 1.0 - pos], axis=-1)
     return pair

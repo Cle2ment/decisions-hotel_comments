@@ -24,6 +24,12 @@ OOF 指标仍来自各折留出样本，不用全量数据的平均输出冒充 
 ``metrics.json`` 记录各 repeat 结果（``oof_calibrated_repeats``）与均值/std
 汇总（``oof_calibrated_summary``）；``config.json`` 记录 repeats/seeds/bagged。
 
+``--method histogram`` 时改用等宽分箱校准（HistogramCalibrator，与等宽箱
+ECE 口径对齐）：OOF 用 ``histogram_oof_probs``，最终在全部 validation 上
+拟合并保存 ``<out-dir>/histogram.joblib``；``config.json`` 记录
+method/n_bins/alpha。histogram 暂不支持 ``--bagged``/``--repeats>1``。
+默认 ``--method isotonic`` 行为不变。
+
 禁止在 test 预测上运行：输入文件名（主名）含 "test" 直接拒绝。
 """
 
@@ -31,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -61,11 +68,43 @@ def main() -> int:
         "seed + i*1009 派生种子重新划分分层折，每组拟合 folds 个 bagged "
         "模型，合并保存 isotonic_repeated.joblib，OOF 按 repeat 记录指标",
     )
+    parser.add_argument(
+        "--method",
+        choices=["isotonic", "histogram"],
+        default="isotonic",
+        help="校准方法（默认 isotonic，行为不变）；histogram 为等宽分箱校准，"
+        "保存 histogram.joblib，config 记录 method/n_bins/alpha",
+    )
+    parser.add_argument(
+        "--n-bins",
+        type=int,
+        default=15,
+        help="histogram 等宽分箱数（仅 --method histogram，默认 15）",
+    )
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=1.0,
+        help="histogram 平滑强度（仅 --method histogram，>=0，默认 1.0）",
+    )
     args = parser.parse_args()
 
     if args.repeats < 1:
         print(f"--repeats 必须 >= 1，得到 {args.repeats}", file=sys.stderr)
         return 2
+    if args.method == "histogram":
+        if args.bagged or args.repeats > 1:
+            print(
+                "--method histogram 暂不支持 --bagged / --repeats>1",
+                file=sys.stderr,
+            )
+            return 2
+        if args.n_bins < 1:
+            print(f"--n-bins 必须 >= 1，得到 {args.n_bins}", file=sys.stderr)
+            return 2
+        if not math.isfinite(args.alpha) or args.alpha < 0:
+            print(f"--alpha 必须为有限非负数，得到 {args.alpha}", file=sys.stderr)
+            return 2
 
     pred_path = Path(args.predictions)
     if "test" in pred_path.stem.lower():
@@ -82,9 +121,11 @@ def main() -> int:
     import pandas as pd
 
     from hotel_sentiment.calibration import (
+        HistogramCalibrator,
         fit_isotonic,
         fit_isotonic_bagged,
         fit_isotonic_repeated,
+        histogram_oof_probs,
         isotonic_oof_probs,
         isotonic_oof_probs_repeated,
         repeat_seed,
@@ -107,7 +148,23 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     repeated_metrics = None
-    if args.repeats == 1:
+    if args.method == "histogram":
+        # 等宽分箱校准：OOF 与最终模型同口径，直接匹配等宽箱 ECE
+        oof = histogram_oof_probs(
+            probs,
+            labels,
+            n_splits=args.folds,
+            seed=args.seed,
+            alpha=args.alpha,
+            n_bins=args.n_bins,
+        )
+        oof_metrics = compute_metrics(labels, oof)
+        model = HistogramCalibrator(n_bins=args.n_bins, alpha=args.alpha).fit(
+            probs, labels
+        )
+        model_path = save_isotonic(model, out_dir / "histogram.joblib")
+        fit_scope = "full_validation（OOF 仅用于评估；最终模型用全部 validation 拟合）"
+    elif args.repeats == 1:
         # OOF 指标始终来自各折留出样本（与 bagged 无关，不用全量平均冒充 OOF）
         oof = isotonic_oof_probs(probs, labels, n_splits=args.folds, seed=args.seed)
         oof_metrics = compute_metrics(labels, oof)
@@ -157,8 +214,7 @@ def main() -> int:
         )
 
     config = {
-        "method": "isotonic",
-        "sklearn_params": {"out_of_bounds": "clip", "y_min": 0.0, "y_max": 1.0},
+        "method": args.method,
         "predictions_csv": str(pred_path),
         "n_samples": len(df),
         "folds": args.folds,
@@ -168,6 +224,11 @@ def main() -> int:
         "bagged": bool(args.bagged),
         "fit_scope": fit_scope,
     }
+    if args.method == "histogram":
+        config["n_bins"] = args.n_bins
+        config["alpha"] = args.alpha
+    else:
+        config["sklearn_params"] = {"out_of_bounds": "clip", "y_min": 0.0, "y_max": 1.0}
     with open(out_dir / "config.json", "w", encoding="utf-8") as f:
         json.dump(config, f, ensure_ascii=False, indent=2)
         f.write("\n")
@@ -191,7 +252,7 @@ def main() -> int:
     )
     if repeated_metrics is None:
         print(
-            f"[oof-isotonic] acc={oof_metrics['accuracy']:.4f} "
+            f"[oof-{args.method}] acc={oof_metrics['accuracy']:.4f} "
             f"macro_f1={oof_metrics['macro_f1']:.4f} ece={oof_metrics['ece']:.4f}"
         )
     else:
