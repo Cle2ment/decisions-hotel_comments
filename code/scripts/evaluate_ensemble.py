@@ -24,21 +24,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 ROOT = Path(__file__).resolve().parents[2]
 
-import predict as predict_mod  # noqa: E402
-from calibration import load_temperature  # noqa: E402
-from fusion import (  # noqa: E402
+import predict as predict_mod
+from calibration import load_temperature
+from fusion import (
     baseline_prob_positive,
     fuse_probs,
     load_fused_baseline,
 )
-from metrics import (  # noqa: E402
+from metrics import (
     accuracy,
     expected_calibration_error,
     macro_f1,
     per_class_recall,
     predict_labels,
 )
-from modeling import (  # noqa: E402
+from modeling import (
     DEFAULT_HEAD_MAX_LEN,
     MAX_LEN,
     load_agent,
