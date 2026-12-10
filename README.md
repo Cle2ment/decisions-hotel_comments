@@ -79,10 +79,10 @@ uv run --locked ty check src tests
 | Laya + confidence fallback（校准前） | validation | 0.9228 | 0.9089 | 0.0277 | 19.1 ms（GPU） |
 | Laya + confidence fallback（校准折外验证） | validation OOF | 0.9202 | 0.9054 | 0.0146 | — |
 | TF-IDF(1,3) + Logistic C=4 | test | 0.9111 | 0.8943 | 0.0656 | 0.450 ms（CPU） |
-| Laya + confidence fallback + bagged isotonic | test | 0.9149 | **0.8988** | **0.0197** | 20.3 ms（GPU） |
+| Laya + confidence fallback + bagged isotonic | test | 0.9149 | **0.8988** | **0.0197** | 22.4 ms（GPU） |
 
-最终模型的 test Macro-F1 比优化基线高 0.0045，比未融合 J 高 0.0247，比旧 E_extended 高 0.0279；ECE 比基线低 0.0459，但比未融合 J 高 0.0006。合并前向使平均耗时由 31.0 ms 降至 20.3 ms，降低约 35%。两种模型的硬件不同，耗时不作直接高低判断。
+最终模型的 test Macro-F1 比优化基线高 0.0045，比未融合 J 高 0.0247，比旧 E_extended 高 0.0279；ECE 比基线低 0.0459，但比未融合 J 高 0.0006。合并前向使平均耗时由 31.0 ms 降至 22.4 ms，降低约 28%。两种模型的硬件不同，耗时不作直接高低判断。
 
-最终产物位于 `artifacts/final/laya/`、`artifacts/final/baseline/`、`artifacts/final/analysis_validation/` 和 `artifacts/final/figures/`。当前代码已通过 337 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测复跑一致性检查。
+最终产物位于 `artifacts/final/laya/`、`artifacts/final/baseline/`、`artifacts/final/analysis_validation/` 和 `artifacts/final/figures/`。当前代码已通过 360 项测试、Ruff、ty、编码器训练前后指纹一致性检查和离线预测复跑一致性检查。
 
 离线预测输出为课题一提交格式（`id,pred_label,confidence,latency_ms` + `<output>.meta.json`）。同一输入与配置复跑时 `id/pred_label/confidence` 逐行一致；`latency_ms` 与 meta 中的耗时字段是真实测量（含首条 CUDA 预热），跨复跑不逐字节复现，也不以固定 SHA-256 作为验收口径。
