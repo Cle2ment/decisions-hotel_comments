@@ -209,7 +209,8 @@ def apply_isotonic(model, prob_positive) -> np.ndarray:
     """用已拟合的概率校准器变换正类概率，返回 clip 到 [0,1] 的数组。
 
     ``model`` 可以是任何带 ``predict`` 方法的已拟合校准器（单个
-    IsotonicRegression、``HistogramCalibrator``、``PlattCalibrator`` 等），
+    IsotonicRegression、``HistogramCalibrator``、``PlattCalibrator``、
+    ``DirectionPreservingCalibrator`` 等），
     也可以是这类模型的列表/元组（bagging）：列表时逐模型 predict 后取均值
     再 clip，降低单模型方差。空列表或非法类型明确报错。对 isotonic 模型
     行为与既有版本一致。
@@ -523,6 +524,110 @@ def platt_oof_probs(
         p.reshape(-1, 1), y
     ):
         model = fit_platt(p[train_idx], y[train_idx])
+        oof[held_idx] = apply_isotonic(model, p[held_idx])
+    if np.isnan(oof).any():
+        raise RuntimeError("OOF 校准存在未覆盖样本")
+    return oof
+
+
+# ---------------------------------------------------------------- 保方向置信度校准
+
+_DIR_CONF_MIN = 0.5
+
+
+def _validate_decision_threshold(threshold) -> float:
+    if isinstance(threshold, bool) or not isinstance(
+        threshold, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(f"threshold 必须为数值，得到 {threshold!r}")
+    t = float(threshold)
+    if not np.isfinite(t) or not (0.0 < t < 1.0):
+        raise ValueError(f"threshold 必须位于 (0,1)，得到 {threshold!r}")
+    return t
+
+
+class DirectionPreservingCalibrator:
+    """保类别方向的置信度校准：只校准置信度，绝不改变阈值处的预测类别。
+
+    ``fit(prob_positive, labels, threshold=0.5)``：``pred = p >= threshold``，
+    置信度 ``confidence = max(p, 1-p)``，``correct = pred == labels``；用
+    ``IsotonicRegression(out_of_bounds='clip', y_min=0.5, y_max=1.0)`` 拟合
+    ``confidence -> 正确率``。
+
+    ``calibrate(prob_positive, threshold=0.5)``：保持 ``pred`` 不变，
+    ``cal_conf = max(model.predict(max(p, 1-p)), 0.5)``，据此重建
+    ``p' = cal_conf（pred=1）或 1-cal_conf（pred=0）``。由于 cal_conf 恒在
+    [0.5,1]，重建后的概率满足 ``p' >= 0.5 ⟺ pred == 1``——结构上绝不跨
+    决策阈值，标签逐位不变。
+
+    ``predict`` 等价于 ``calibrate``（threshold=0.5），``predict`` 语义与
+    IsotonicRegression 一致，可直接用于 ``apply_isotonic`` 与
+    ``save_isotonic``/``load_isotonic``。只能在 validation 上拟合，
+    禁止接触 test。
+    """
+
+    def __init__(self):
+        self.model_: Any = None  # 延迟创建的 IsotonicRegression（fit 后存在）
+
+    def fit(self, prob_positive, labels, threshold: float = 0.5):
+        from sklearn.isotonic import IsotonicRegression
+
+        t = _validate_decision_threshold(threshold)
+        p, y = _validate_prob_labels(prob_positive, labels)
+        pred = (p >= t).astype(int)
+        conf = np.maximum(p, 1.0 - p)
+        correct = (pred == y).astype(np.float64)
+        model = IsotonicRegression(out_of_bounds="clip", y_min=0.5, y_max=1.0)
+        model.fit(conf, correct)
+        self.model_ = model
+        return self
+
+    def calibrate(self, prob_positive, threshold: float = 0.5) -> np.ndarray:
+        if self.model_ is None:
+            raise ValueError("DirectionPreservingCalibrator 尚未 fit，无法 calibrate")
+        t = _validate_decision_threshold(threshold)
+        p = np.asarray(prob_positive, dtype=np.float64).ravel()
+        if p.size == 0:
+            raise ValueError("prob_positive 为空")
+        if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
+            raise ValueError("prob_positive 必须位于 [0, 1]")
+        pred = (p >= t).astype(int)
+        conf = np.maximum(p, 1.0 - p)
+        cal_conf = np.clip(
+            np.maximum(
+                np.asarray(self.model_.predict(conf), dtype=np.float64), _DIR_CONF_MIN
+            ),
+            _DIR_CONF_MIN,
+            1.0,
+        )
+        # pred=0 行重建值必须严格低于 0.5（判类规则 p>=0.5 为正类）；
+        # cal_conf 恰为 0.5 时把重建值压到 0.5 以下一位，保证零翻转。
+        just_below = np.nextafter(0.5, 0.0)
+        return np.where(pred == 1, cal_conf, np.minimum(1.0 - cal_conf, just_below))
+
+    def predict(self, prob_positive) -> np.ndarray:
+        """apply_isotonic 兼容入口：等价于 ``calibrate(prob_positive)``（0.5）。"""
+        return self.calibrate(prob_positive)
+
+
+def direction_oof_probs(
+    prob_positive, labels, n_splits: int = 5, seed: int = 42, threshold: float = 0.5
+) -> np.ndarray:
+    """分层 K 折 OOF 保方向置信度校准概率（与 isotonic OOF 同一折划分）。
+
+    每折只用其余折拟合 ``DirectionPreservingCalibrator``；返回与输入等长的
+    OOF 校准概率，且逐条 ``(p >= threshold)`` 与校准前完全一致（零翻转）。
+    每类样本数必须 >= n_splits。禁止接触 test。
+    """
+    t = _validate_decision_threshold(threshold)
+    p, y = _validate_prob_labels(prob_positive, labels)
+    oof = np.full(p.shape, np.nan, dtype=np.float64)
+    for train_idx, held_idx in _stratified_kfold(y, n_splits, seed).split(
+        p.reshape(-1, 1), y
+    ):
+        model = DirectionPreservingCalibrator().fit(
+            p[train_idx], y[train_idx], threshold=t
+        )
         oof[held_idx] = apply_isotonic(model, p[held_idx])
     if np.isnan(oof).any():
         raise RuntimeError("OOF 校准存在未覆盖样本")

@@ -1396,3 +1396,112 @@ def test_fusion_metadata_records_calibration_scope():
     assert meta is not None
     assert meta["calibration_method"] == "platt"
     assert meta["calibration_scope"] == "fallback_only"
+
+
+# ---------------------------------------------------------------- direction_isotonic 校准
+
+
+def make_direction(tmp_path, name="direction_isotonic.joblib"):
+    """用小数据拟合并保存一个真实保方向校准器，返回 (model, 绝对路径)。"""
+    from hotel_sentiment.calibration import (
+        DirectionPreservingCalibrator,
+        save_isotonic,
+    )
+
+    model = DirectionPreservingCalibrator().fit(
+        [0.1, 0.2, 0.4, 0.6, 0.8, 0.9], [0, 0, 0, 1, 1, 1]
+    )
+    path = save_isotonic(model, tmp_path / name)
+    return model, path
+
+
+def test_validate_calibration_config_allows_direction_isotonic():
+    cfg = validate_fusion_config(
+        calibration_fusion_config(
+            "b.joblib", "dir.joblib", calibration_method="direction_isotonic"
+        )
+    )
+    assert cfg is not None
+    assert cfg.calibration_method == "direction_isotonic"
+    assert cfg.calibration_scope == "all"  # 缺省归一化
+
+
+def test_load_fused_baseline_loads_direction_calibrator(tmp_path):
+    from hotel_sentiment.calibration import apply_isotonic
+
+    _, base_path = make_tiny_pipeline(tmp_path)
+    model, dir_path = make_direction(tmp_path)
+    fused = load_fused_baseline(
+        calibration_fusion_config(
+            base_path, dir_path, calibration_method="direction_isotonic"
+        ),
+        tmp_path,
+    )
+    assert fused is not None and fused.calibrator is not None
+    np.testing.assert_allclose(
+        apply_isotonic(fused.calibrator, [0.3, 0.7]),
+        apply_isotonic(model, [0.3, 0.7]),
+        rtol=1e-12,
+    )
+
+
+def test_fuse_probs_direction_calibrator_preserves_fused_labels(tmp_path):
+    """保方向校准器在融合/回退概率生成后应用：融合标签逐位不变。"""
+    from hotel_sentiment.calibration import (
+        DirectionPreservingCalibrator,
+        apply_isotonic,
+    )
+
+    fusion = make_fusion()
+    laya = np.array([[0.95, 0.05], [0.6, 0.4], [0.3, 0.7], [0.05, 0.95]])
+    base = np.array([0.2, 0.4, 0.8, 0.9])
+    raw = fuse_probs(laya, base, fusion.config)
+    model = DirectionPreservingCalibrator().fit(
+        [0.1, 0.2, 0.4, 0.6, 0.8, 0.9], [0, 0, 0, 1, 1, 1]
+    )
+    out = fuse_probs(laya, base, fusion.config, calibrator=model)
+    np.testing.assert_array_equal(out[:, 0] >= 0.5, raw[:, 0] >= 0.5)
+    np.testing.assert_allclose(out[:, 0], apply_isotonic(model, raw[:, 0]), rtol=1e-12)
+    np.testing.assert_allclose(out[:, 1], 1.0 - out[:, 0], rtol=1e-12)
+    # 校准确实改变了置信度（非恒等映射），但类别不变
+    assert not np.array_equal(out[:, 0], raw[:, 0])
+
+
+def test_fuse_probs_direction_calibrator_fallback_only_preserves_fallback_labels():
+    """fallback_only + 保方向校准：回退行类别不变，非回退行保持 Laya 概率。"""
+    from hotel_sentiment.calibration import DirectionPreservingCalibrator
+
+    config = FusionConfig(
+        method="confidence_fallback",
+        laya_weight=W_LAYA,
+        baseline_weight=W_BASE,
+        baseline_model="stub.joblib",
+        confidence_threshold=0.9,
+        calibration_method="direction_isotonic",
+        calibration_model="dir.joblib",
+        calibration_scope="fallback_only",
+    )
+    laya = np.array([[0.95, 0.05], [0.5, 0.5], [0.2, 0.8]])
+    base = np.array([0.3, 0.7, 0.9])
+    raw = fuse_probs(laya, base, config)
+    model = DirectionPreservingCalibrator().fit(
+        [0.1, 0.2, 0.4, 0.6, 0.8, 0.9], [0, 0, 0, 1, 1, 1]
+    )
+    out = fuse_probs(laya, base, config, calibrator=model)
+    assert out[0, 0] == pytest.approx(0.95)  # 非回退行保持 Laya 原概率
+    np.testing.assert_array_equal(out[:, 0] >= 0.5, raw[:, 0] >= 0.5)
+
+
+def test_fusion_metadata_records_direction_calibration():
+    cfg = FusionConfig(
+        method="weighted_probability",
+        laya_weight=0.9,
+        baseline_weight=0.1,
+        baseline_model="b.joblib",
+        calibration_method="direction_isotonic",
+        calibration_model="dir.joblib",
+    )
+    meta = fusion_metadata(cfg)
+    assert meta is not None
+    assert meta["calibration_method"] == "direction_isotonic"
+    assert meta["calibration_model"] == "dir.joblib"

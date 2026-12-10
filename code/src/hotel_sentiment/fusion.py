@@ -34,11 +34,12 @@ run config 可选 ``fusion`` 字段（缺省 = 不融合，行为与既有口径
 - 可选 ``temperature``（有限正数）：对融合后的 ``[p, 1-p]`` 先取 log
   （clip 到 1e-12）得到 log 概率，再调用 ``calibration.apply_temperature``
   做最终校准（等价于 ``p^(1/T)`` 归一化）；缺省不改变融合概率；
-- 可选概率校准：``calibration_method="isotonic"``（保序回归）或
-  ``"histogram"``（等宽分箱）+ ``calibration_model``（路径解析与
-  ``baseline_model`` 一致）指定 validation 上拟合的校准器；在每次
-  ``fuse_probs`` 输出（含可选温度缩放）后应用，空评论回退同样校准；
-  缺省无校准器行为不变；
+- 可选概率校准：``calibration_method="isotonic"``（保序回归）、
+  ``"histogram"``（等宽分箱）、``"platt"``（logistic）或
+  ``"direction_isotonic"``（保方向置信度校准）+ ``calibration_model``
+  （路径解析与 ``baseline_model`` 一致）指定 validation 上拟合的校准器；
+  在每次 ``fuse_probs`` 输出（含可选温度缩放）后应用，空评论回退同样
+  校准；缺省无校准器行为不变；
 - ``baseline_model`` 相对路径基于仓库根解析，不硬编码本机绝对路径；
 - fusion 存在时推理耗时必须包含 baseline 概率计算与校准（调用方在计时段内调用）。
 """
@@ -67,14 +68,16 @@ FUSION_METHODS = (
     FUSION_METHOD_CONFIDENCE_FALLBACK,
 )
 
-#: 可选的融合后概率校准方法（isotonic / histogram / platt）。
+#: 可选的融合后概率校准方法（isotonic / histogram / platt / direction_isotonic）。
 CALIBRATION_METHOD_ISOTONIC = "isotonic"
 CALIBRATION_METHOD_HISTOGRAM = "histogram"
 CALIBRATION_METHOD_PLATT = "platt"
+CALIBRATION_METHOD_DIRECTION = "direction_isotonic"
 CALIBRATION_METHODS = (
     CALIBRATION_METHOD_ISOTONIC,
     CALIBRATION_METHOD_HISTOGRAM,
     CALIBRATION_METHOD_PLATT,
+    CALIBRATION_METHOD_DIRECTION,
 )
 
 #: 校准器应用范围：all（全部融合输出，默认）或 fallback_only（仅回退行）。
@@ -338,10 +341,11 @@ def fuse_probs(
     配置含 ``temperature`` 时先对 ``[p, 1-p]`` 取 log（clip 到 1e-12）
     再套用 ``calibration.apply_temperature``（该函数期望 logits，直接传
     概率会把分布错误地压向 0.5）；随后若给出 ``calibrator``（isotonic /
-    histogram / platt，与 ``load_fused_baseline`` 加载的一致），按
-    ``calibration_scope`` 应用：``all``（默认）对全部输出正类概率校准，
-    ``fallback_only`` 仅对 confidence_fallback 模式下回退到 baseline 的行
-    （Laya 置信度 < 阈值）校准，其余行保持 Laya 原概率。缺省无校准器行为不变。
+    histogram / platt / direction_isotonic，与 ``load_fused_baseline``
+    加载的一致），按 ``calibration_scope`` 应用：``all``（默认）对全部输出
+    正类概率校准，``fallback_only`` 仅对 confidence_fallback 模式下回退到
+    baseline 的行（Laya 置信度 < 阈值）校准，其余行保持 Laya 原概率。
+    缺省无校准器行为不变。
     """
     p_laya = np.asarray(probs_laya, dtype=np.float64)
     if p_laya.ndim != 2 or p_laya.shape[-1] != 2:
