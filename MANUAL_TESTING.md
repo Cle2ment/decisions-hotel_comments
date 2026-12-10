@@ -126,7 +126,7 @@ uv run python scripts/analyze_errors.py \
 
 应生成 `slice_metrics.json`、`slice_predictions.csv` 和 `failure_cases.csv`。这些分片是规则候选，失败原因仍需人工复核，不能把字符串命中当作人工标注结论。
 
-最终冻结参考值：Laya + confidence fallback + fallback-only Platt 的校准折外验证 Macro-F1 约 0.8984、ECE 约 0.0153；test Macro-F1 约 0.8961、ECE 约 0.0180。最终 test 高于优化基线的 Macro-F1，ECE 已低于 0.0191；合并前向使耗时明显下降。
+最终冻结参考值：Laya + confidence fallback + direction-preserving isotonic 的校准折外验证 Macro-F1 约 0.9089、ECE 约 0.0227；test Macro-F1 约 0.8988、ECE 约 0.0162。最终 test 高于优化基线的 Macro-F1，ECE 已低于 0.0191；合并前向使耗时明显下降。
 
 ### 候选矩阵的暂停与恢复
 
