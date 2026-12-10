@@ -25,9 +25,13 @@ from laya.train import encode_item, encode_state, make_item, soft_ce_loss, to_in
 from .calibration import (
     apply_temperature,
     expected_calibration_error,
+    fit_option_average_temperature,
     fit_temperature,
+    option_average_probability,
     save_temperature,
 )
+from .metrics import expected_calibration_error as binary_expected_calibration_error
+from .metrics import predict_labels
 from .modeling import (
     ANSWER_TO_LABEL,
     MAX_LEN,
@@ -43,6 +47,7 @@ from .prompting import (
     QUESTION_CURRENT,
     QUESTION_CURRENT_REVERSED,
     build_question_items,
+    positive_column,
 )
 
 _N_OPTIONS = 2  # [positive, negative]
@@ -160,6 +165,40 @@ def weighted_soft_ce_loss(
     per_sample = -(target * logp * mask).sum(-1)
     weight = 1.0 + (negative_loss_weight - 1.0) * target[:, 1]
     return (per_sample * weight).sum() / per_sample.numel()
+
+
+def calibrate_dual_order(
+    prob_positive_current: np.ndarray,
+    prob_positive_reversed: np.ndarray,
+    labels: np.ndarray,
+) -> dict[str, Any]:
+    """双顺序平均口径的联合温度校准（shuffle_options=True 专用，纯函数可测）。
+
+    输入是 T=1.0 下的原始 prob_positive（current/reversed 各自 sigmoid），
+    以 ``source_temperature=1.0`` 调用 ``fit_option_average_temperature`` 拟合
+    联合 T，再用 ``option_average_probability`` 计算最终平均概率。返回
+    temperature / calibrated_val_macro_f1 / val_ece_15bins（平均概率、core
+    二元口径）/ single_order_val_macro_f1（current 顺序原始概率、阈值 0.5）。
+    """
+    temperature = fit_option_average_temperature(
+        prob_positive_current,
+        prob_positive_reversed,
+        labels,
+        source_temperature=1.0,
+    )
+    p_avg = option_average_probability(
+        prob_positive_current, prob_positive_reversed, 1.0, temperature
+    )
+    y = np.asarray(labels)
+    return {
+        "temperature": temperature,
+        "calibrated_val_macro_f1": macro_f1(y, predict_labels(p_avg)),
+        "val_ece_15bins": binary_expected_calibration_error(y, p_avg),
+        "single_order_val_macro_f1": macro_f1(
+            y, predict_labels(np.asarray(prob_positive_current, dtype=np.float64))
+        ),
+        "probs_avg": p_avg,
+    }
 
 
 def macro_f1(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -437,14 +476,68 @@ def train_head(
     if fp_before != fp_after:
         raise RuntimeError("训练前后编码器指纹不一致，冻结失效！")
 
-    # 验证集温度校准（不用测试集）
+    # 验证集温度校准（不用测试集）。best epoch 选择始终基于 current 顺序
+    # Macro-F1（训练循环内），此处只做校准与最终指标，不影响选优规则。
     val_logits = compute_logits(
         model, tok, val_items, device, config.max_len, head_max_len
     )
-    temperature = fit_temperature(val_logits, y_val_opt)
-    val_probs = apply_temperature(val_logits, temperature)
-    calibrated_f1 = macro_f1(y_val, 1 - val_probs.argmax(axis=-1))
-    ece = expected_calibration_error(val_probs, y_val_opt, n_bins=15)
+    if config.shuffle_options:
+        # 双顺序联合校准：current/reversed 各自 sigmoid 后取平均的口径。
+        val_cur_items, valid_cur_v, _ = build_question_items(
+            tok, val_reviews, val_labels, QUESTION_CURRENT, config.max_len, head_max_len
+        )
+        val_rev_items, valid_rev_v, _ = build_question_items(
+            tok,
+            val_reviews,
+            val_labels,
+            QUESTION_CURRENT_REVERSED,
+            config.max_len,
+            head_max_len,
+        )
+        idx_cur = [v["index"] for v in valid_cur_v]
+        idx_rev = [v["index"] for v in valid_rev_v]
+        if idx_cur != idx_rev or len(idx_cur) != len(val_items):
+            raise RuntimeError("validation current/reversed 变体索引不对齐")
+        # y_val 对齐校验：current 的 target[0]=1 ⇔ label=1；reversed 镜像
+        for it, it_rev, y in zip(val_cur_items, val_rev_items, y_val):
+            if (it["target"][0] == 1.0) != (y == 1):
+                raise RuntimeError("current 顺序 target 与 y_val 不对齐")
+            if (it_rev["target"][1] == 1.0) != (y == 1):
+                raise RuntimeError("reversed 顺序 target 与 y_val 不对齐")
+        logits_cur = compute_logits(
+            model, tok, val_cur_items, device, config.max_len, head_max_len
+        )
+        logits_rev = compute_logits(
+            model, tok, val_rev_items, device, config.max_len, head_max_len
+        )
+        # 原始概率（T=1.0）：正类列按问题变体的 key 查，不硬编码
+        pp_cur = apply_temperature(logits_cur, 1.0)[
+            :, positive_column(QUESTION_CURRENT)
+        ]
+        pp_rev = apply_temperature(logits_rev, 1.0)[
+            :, positive_column(QUESTION_CURRENT_REVERSED)
+        ]
+        dual = calibrate_dual_order(pp_cur, pp_rev, y_val)
+        temperature = dual["temperature"]
+        calibrated_f1 = dual["calibrated_val_macro_f1"]
+        ece = dual["val_ece_15bins"]
+        single_order_f1 = dual["single_order_val_macro_f1"]
+        dual_order_calibration = {
+            "source_temperature": 1.0,
+            "scope": "validation",
+            "note": (
+                "推理口径 inference_option_order=average_current_reversed："
+                "current/reversed 各自 sigmoid(z/T) 后取平均概率，阈值 0.5；"
+                "temperature.json 即联合 T。best epoch 选择仍为 current 顺序 Macro-F1。"
+            ),
+        }
+    else:
+        temperature = fit_temperature(val_logits, y_val_opt)
+        val_probs = apply_temperature(val_logits, temperature)
+        calibrated_f1 = macro_f1(y_val, 1 - val_probs.argmax(axis=-1))
+        ece = expected_calibration_error(val_probs, y_val_opt, n_bins=15)
+        single_order_f1 = None
+        dual_order_calibration = None
 
     run_config = {
         "model_id": agent.model_id,
@@ -457,7 +550,13 @@ def train_head(
         "encoder_fingerprint": fp_before,
         "best_epoch": best["epoch"],
         "answer_to_label": ANSWER_TO_LABEL,
+        "inference_option_order": (
+            "average_current_reversed" if config.shuffle_options else "current"
+        ),
+        "decision_threshold": 0.5,
     }
+    if dual_order_calibration is not None:
+        run_config["dual_order_calibration"] = dual_order_calibration
     save_head(model, run_config, out)
     save_temperature(temperature, out / "temperature.json")
     history = {
@@ -493,6 +592,8 @@ def train_head(
         "calibrated_val_macro_f1": calibrated_f1,
         "val_ece_15bins": ece,
         "temperature": temperature,
+        "single_order_val_macro_f1": single_order_f1,
+        "inference_option_order": run_config["inference_option_order"],
         "encoder_fingerprint": fp_before,
         "param_counts": counts,
     }
