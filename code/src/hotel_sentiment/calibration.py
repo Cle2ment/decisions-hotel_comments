@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 _T_MIN, _T_MAX = 0.05, 50.0
+_BCE_EPS = 1e-12  # BCE 输入 clamp，避免 0/1 概率触发 torch 警告
 
 
 def fit_temperature(logits: np.ndarray, labels: np.ndarray) -> float:
@@ -39,6 +40,106 @@ def apply_temperature(logits: np.ndarray, temperature: float) -> np.ndarray:
     z = z - z.max(axis=-1, keepdims=True)
     e = np.exp(z)
     return e / e.sum(axis=-1, keepdims=True)
+
+
+def fit_option_average_temperature(
+    prob_current: np.ndarray,
+    prob_reversed: np.ndarray,
+    labels: np.ndarray,
+    source_temperature: float,
+) -> float:
+    """拟合“双顺序 sigmoid 概率取平均”口径下的共享温度 T（返回 float）。
+
+    口径：推理时先对每个顺序各自计算 ``p = sigmoid(z / T)``（z 为该顺序的
+    二分类 logit），再取概率平均 ``p_avg = (p1 + p2) / 2``。已知原始温度
+    ``T0`` 时，预测 CSV 中的概率可恢复 logit 差 ``z_i = logit(p_i) * T0``；
+    本函数对 ``p_avg(T)`` 最小化二元交叉熵 ``BCE(y, p_avg)`` 拟合 T。
+
+    为什么不能直接 ``fit_temperature(np.mean([logit(p1), logit(p2)]))``：
+    那是对“logit 平均再 sigmoid”口径（先平均 logits 后过 sigmoid）做
+    softmax 温度拟合，而双顺序推理是“各自 sigmoid 后平均概率”——sigmoid
+    与平均的顺序不可交换，两种口径的最优温度与概率形状都不同；对平均概率
+    直接套 ``fit_temperature`` 也一样，它最小化的是交叉熵对 softmax 概率，
+    与二元 BCE 目标不一致。
+
+    严格校验：概率必须严格在 (0,1)（logit 需有限）、label 只能 0/1、
+    温度必须为有限正数；长度须一致且非空。
+    """
+    arrays = []
+    for name, arr in (("prob_current", prob_current), ("prob_reversed", prob_reversed)):
+        a = np.array(
+            arr, dtype=np.float64, copy=True
+        )  # copy：避免 pandas 只读视图触发 torch 警告
+        if a.ndim != 1:
+            raise ValueError(f"{name} 必须是一维，形状 {a.shape}")
+        if not np.all(np.isfinite(a)):
+            raise ValueError(f"{name} 含非有限值")
+        if a.size == 0 or np.any(a <= 0.0) or np.any(a >= 1.0):
+            raise ValueError(f"{name} 的概率必须严格在 (0,1) 内")
+        arrays.append(a)
+    p1, p2 = arrays
+    y = np.array(labels, copy=True)  # copy：同上，避免只读视图进 torch
+    if y.shape != p1.shape:
+        raise ValueError(f"labels 形状不匹配: {y.shape} vs {p1.shape}")
+    if not np.all(np.isin(y, (0, 1))):
+        raise ValueError(f"labels 只能为 0/1，发现: {sorted(set(y.tolist()))}")
+    if not np.isfinite(source_temperature) or source_temperature <= 0:
+        raise ValueError(
+            f"source_temperature 必须为有限正数，得到 {source_temperature}"
+        )
+
+    z1 = torch.logit(torch.as_tensor(p1, dtype=torch.float64)) * source_temperature
+    z2 = torch.logit(torch.as_tensor(p2, dtype=torch.float64)) * source_temperature
+    y_t = torch.as_tensor(y, dtype=torch.float64)
+    log_t = torch.zeros(1, dtype=torch.float64, requires_grad=True)
+    opt = torch.optim.LBFGS([log_t], lr=0.5, max_iter=200, tolerance_grad=1e-10)
+
+    def p_avg(t: torch.Tensor) -> torch.Tensor:
+        return (torch.sigmoid(z1 / t) + torch.sigmoid(z2 / t)) / 2
+
+    def closure():
+        opt.zero_grad()
+        t = log_t.exp().clamp(_T_MIN, _T_MAX)
+        prob = p_avg(t).clamp(_BCE_EPS, 1.0 - _BCE_EPS)
+        loss = torch.nn.functional.binary_cross_entropy(prob, y_t)
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    return float(log_t.exp().clamp(_T_MIN, _T_MAX).item())
+
+
+def option_average_probability(
+    prob_current: np.ndarray,
+    prob_reversed: np.ndarray,
+    source_temperature: float,
+    temperature: float,
+) -> np.ndarray:
+    """按双顺序平均口径计算 p_avg(T)：恢复 logit 差后各自 sigmoid 再平均。"""
+    arrays = []
+    for name, arr in (("prob_current", prob_current), ("prob_reversed", prob_reversed)):
+        a = np.asarray(arr, dtype=np.float64)
+        if (
+            not np.all(np.isfinite(a))
+            or a.size == 0
+            or np.any(a <= 0.0)
+            or np.any(a >= 1.0)
+        ):
+            raise ValueError(f"{name} 的概率必须严格在 (0,1) 内")
+        arrays.append(a)
+    p1, p2 = arrays
+    if not (np.isfinite(source_temperature) and source_temperature > 0):
+        raise ValueError(
+            f"source_temperature 必须为有限正数，得到 {source_temperature}"
+        )
+    if not (np.isfinite(temperature) and temperature > 0):
+        raise ValueError(f"temperature 必须为有限正数，得到 {temperature}")
+    z1 = np.log(p1 / (1.0 - p1)) * source_temperature
+    z2 = np.log(p2 / (1.0 - p2)) * source_temperature
+    return (
+        1.0 / (1.0 + np.exp(-z1 / temperature))
+        + 1.0 / (1.0 + np.exp(-z2 / temperature))
+    ) / 2
 
 
 def expected_calibration_error(
