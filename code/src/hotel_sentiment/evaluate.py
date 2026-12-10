@@ -253,7 +253,7 @@ def evaluate_split(
         latency_scope = (
             "average_current_reversed：每条评论 current 与 current_reversed "
             "各前向一次（同一温度各自 softmax 后正类概率算术平均，合并为 "
-            "batch=2 一次前向），耗时包含两次前向；" + latency_scope
+            "batch=2 一次前向），耗时包含两个顺序的合并前向；" + latency_scope
         )
     if fusion is not None:
         latency_scope = (

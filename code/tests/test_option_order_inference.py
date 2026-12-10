@@ -473,7 +473,7 @@ def test_evaluate_split_reads_config_and_applies_threshold(tmp_path):
     meta = metrics["metadata"]
     assert meta["inference_option_order"] == OPTION_ORDER_AVERAGE_CURRENT_REVERSED
     assert meta["decision_threshold"] == 0.75
-    assert "两次前向" in meta["latency_scope"]
+    assert "合并前向" in meta["latency_scope"]
     assert meta["empty_review_fallback_count"] == 1
 
     pred = pd.read_csv(tmp_path / "out" / "validation_predictions.csv")

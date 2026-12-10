@@ -19,7 +19,7 @@ pred_label 取数据标签约定：1=正向，0=负向；confidence 为温度校
 - ``current``（默认）：单次前向，与既有行为逐位一致；
 - ``average_current_reversed``：每条非空评论分别用 current 与
   current_reversed 问题各前向一次，同一温度各自 softmax，两顺序概率
-  算术平均后再按阈值判定；耗时包含两次前向，meta 如实记录。
+  算术平均后再按阈值判定；耗时包含两个顺序的合并前向，meta 如实记录。
   batch=1 时两个顺序的 item 合并为 batch=2 一次前向（逐条耗时口径不变，
   概率与两次独立前向一致，允许浮点微差）；batch=2 时保持每个顺序一批，
   遵守批大小 ≤2。
@@ -592,7 +592,7 @@ def predict_csv(
     if option_order == OPTION_ORDER_AVERAGE_CURRENT_REVERSED:
         latency_scope = (
             "average_current_reversed：每条评论 current 与 current_reversed "
-            "各前向一次（同一温度各自 softmax 后概率算术平均），耗时包含两次前向；"
+            "各前向一次（同一温度各自 softmax 后概率算术平均），耗时包含两个顺序的合并前向；"
             + latency_scope
         )
     if fusion is not None:
