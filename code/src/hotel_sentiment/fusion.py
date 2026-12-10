@@ -1,6 +1,9 @@
-"""混合决策头：Laya 概率与 TF-IDF 基线概率的加权概率融合。
+"""混合决策头：Laya 概率与 TF-IDF 基线概率的融合。
 
-run config 可选 ``fusion`` 字段（缺省 = 不融合，行为与既有口径逐位一致）::
+run config 可选 ``fusion`` 字段（缺省 = 不融合，行为与既有口径逐位一致）。
+两种方法：
+
+``weighted_probability``（加权概率融合）::
 
     "fusion": {
         "method": "weighted_probability",
@@ -10,9 +13,24 @@ run config 可选 ``fusion`` 字段（缺省 = 不融合，行为与既有口径
         "temperature": 0.8258714443187212
     }
 
+``confidence_fallback``（低置信回退基线）::
+
+    "fusion": {
+        "method": "confidence_fallback",
+        "laya_weight": 0.9,
+        "baseline_weight": 0.1,
+        "baseline_model": "artifacts/final/baseline/baseline_tfidf_logreg.joblib",
+        "confidence_threshold": 0.9
+    }
+
 口径：
 - 逐条复用 ``baseline.predict_proba_positive`` 计算 baseline 正类概率
-  （不复制 TF-IDF 训练），与 Laya 校准概率按权重加权平均；
+  （不复制 TF-IDF 训练）；
+- ``weighted_probability``：Laya 与 baseline 正类概率按权重加权平均；
+- ``confidence_fallback``：Laya 置信度 ``max(p, 1-p)`` 低于
+  ``confidence_threshold``（必须位于 (0,1)）时采用 baseline 正类概率，
+  否则采用 Laya 正类概率；权重字段仍保留（metadata/兼容）但计算不依赖；
+  空评论回退 confidence=0.5 自然低于阈值而走 baseline，符合回退语义；
 - 可选 ``temperature``（有限正数）：对融合后的 ``[p, 1-p]`` 先取 log
   （clip 到 1e-12）得到 log 概率，再调用 ``calibration.apply_temperature``
   做最终校准（等价于 ``p^(1/T)`` 归一化）；缺省不改变融合概率；
@@ -32,8 +50,17 @@ import numpy as np
 from .baseline import load_model, predict_proba_positive
 from .calibration import apply_temperature
 
-#: 目前唯一支持的融合方法：正类概率加权平均。
+#: 融合方法：正类概率加权平均（默认）。
 FUSION_METHOD_WEIGHTED_PROBABILITY = "weighted_probability"
+
+#: 融合方法：Laya 低置信样本回退 baseline 概率。
+FUSION_METHOD_CONFIDENCE_FALLBACK = "confidence_fallback"
+
+#: 全部合法融合方法。
+FUSION_METHODS = (
+    FUSION_METHOD_WEIGHTED_PROBABILITY,
+    FUSION_METHOD_CONFIDENCE_FALLBACK,
+)
 
 #: fusion 配置允许的键（其余键报错，防止拼写漂移静默生效）。
 FUSION_ALLOWED_KEYS = (
@@ -42,6 +69,7 @@ FUSION_ALLOWED_KEYS = (
     "baseline_weight",
     "baseline_model",
     "temperature",
+    "confidence_threshold",
 )
 
 #: 仓库根（code/src/hotel_sentiment/fusion.py 的上三级），相对 baseline 路径的基准。
@@ -53,13 +81,18 @@ _LOG_PROB_EPS = 1e-12
 
 @dataclass(frozen=True)
 class FusionConfig:
-    """校验后的融合配置；``temperature=None`` 表示不做融合后校准。"""
+    """校验后的融合配置；``temperature=None`` 表示不做融合后校准。
+
+    ``confidence_threshold`` 仅 ``confidence_fallback`` 方法使用（必填，
+    (0,1) 数值）；``weighted_probability`` 下必须为 None。
+    """
 
     method: str
     laya_weight: float
     baseline_weight: float
     baseline_model: str  # 配置原样路径（metadata 记录用）
     temperature: float | None = None
+    confidence_threshold: float | None = None
 
 
 @dataclass(frozen=True)
@@ -95,9 +128,9 @@ def validate_fusion_config(run_config: dict) -> FusionConfig | None:
             f"fusion 含未知键 {sorted(unknown)}，只允许 {list(FUSION_ALLOWED_KEYS)}"
         )
     method = raw.get("method")
-    if method != FUSION_METHOD_WEIGHTED_PROBABILITY:
+    if method not in FUSION_METHODS:
         raise ValueError(
-            f"fusion.method 只支持 {FUSION_METHOD_WEIGHTED_PROBABILITY!r}，得到 {method!r}"
+            f"fusion.method 只支持 {list(FUSION_METHODS)}，得到 {method!r}"
         )
     if "laya_weight" not in raw or "baseline_weight" not in raw:
         raise ValueError("fusion 必须同时给出 laya_weight 与 baseline_weight")
@@ -117,12 +150,39 @@ def validate_fusion_config(run_config: dict) -> FusionConfig | None:
         temperature = float(temperature)
         if not math.isfinite(temperature) or temperature <= 0.0:
             raise ValueError(f"fusion.temperature 必须为有限正数，得到 {temperature!r}")
+    confidence_threshold = raw.get("confidence_threshold")
+    if method == FUSION_METHOD_CONFIDENCE_FALLBACK:
+        if confidence_threshold is None:
+            raise ValueError(
+                "confidence_fallback 必须给出 confidence_threshold（(0,1) 数值）"
+            )
+        if isinstance(confidence_threshold, bool) or not isinstance(
+            confidence_threshold, (int, float)
+        ):
+            raise TypeError(
+                f"fusion.confidence_threshold 必须是 (0,1) 内的数值，"
+                f"得到 {confidence_threshold!r}"
+            )
+        confidence_threshold = float(confidence_threshold)
+        if not math.isfinite(confidence_threshold) or not (
+            0.0 < confidence_threshold < 1.0
+        ):
+            raise ValueError(
+                f"fusion.confidence_threshold 必须位于 (0,1)，"
+                f"得到 {confidence_threshold!r}"
+            )
+    elif confidence_threshold is not None:
+        raise ValueError(
+            f"fusion.confidence_threshold 仅 confidence_fallback 方法支持，"
+            f"{method!r} 不接受该字段"
+        )
     return FusionConfig(
         method=method,
         laya_weight=laya_weight,
         baseline_weight=baseline_weight,
         baseline_model=baseline_model,
         temperature=temperature,
+        confidence_threshold=confidence_threshold,
     )
 
 
@@ -169,6 +229,7 @@ def fusion_metadata(config: FusionConfig | None) -> dict[str, Any] | None:
         "baseline_weight": config.baseline_weight,
         "baseline_model": config.baseline_model,
         "temperature": config.temperature,
+        "confidence_threshold": config.confidence_threshold,
     }
 
 
@@ -180,12 +241,16 @@ def baseline_prob_positive(pipeline: Any, reviews: list[str]) -> np.ndarray:
 def fuse_probs(
     probs_laya: np.ndarray, prob_baseline: np.ndarray, config: FusionConfig
 ) -> np.ndarray:
-    """Laya (N,2) 概率与 baseline (N,) 正类概率按权重融合，返回 (N,2)。
+    """按配置融合 Laya (N,2) 概率与 baseline (N,) 正类概率，返回 (N,2)。
 
-    融合正类概率 ``p = w_laya * p_laya + w_baseline * p_baseline``；
+    - ``weighted_probability``：``p = w_laya * p_laya + w_baseline * p_baseline``；
+    - ``confidence_fallback``：Laya 置信度 ``max(p, 1-p)`` 严格小于
+      ``confidence_threshold`` 的样本采用 baseline 正类概率，其余（含恰好
+      等于阈值）采用 Laya 正类概率；权重不参与计算。
+
     配置含 ``temperature`` 时先对 ``[p, 1-p]`` 取 log（clip 到 1e-12）
     再套用 ``calibration.apply_temperature``（该函数期望 logits，直接传
-    概率会把分布错误地压向 0.5），否则原样返回加权结果。
+    概率会把分布错误地压向 0.5），否则原样返回融合结果。
     """
     p_laya = np.asarray(probs_laya, dtype=np.float64)
     if p_laya.ndim != 2 or p_laya.shape[-1] != 2:
@@ -197,7 +262,14 @@ def fuse_probs(
         )
     if np.any((p_base < 0.0) | (p_base > 1.0)):
         raise ValueError("prob_baseline 必须位于 [0, 1]")
-    fused_pos = config.laya_weight * p_laya[:, 0] + config.baseline_weight * p_base
+    if config.method == FUSION_METHOD_CONFIDENCE_FALLBACK:
+        if config.confidence_threshold is None:
+            raise ValueError("confidence_fallback 缺少 confidence_threshold")
+        confidence = np.maximum(p_laya[:, 0], 1.0 - p_laya[:, 0])
+        use_baseline = confidence < config.confidence_threshold
+        fused_pos = np.where(use_baseline, p_base, p_laya[:, 0])
+    else:
+        fused_pos = config.laya_weight * p_laya[:, 0] + config.baseline_weight * p_base
     pair = np.stack([fused_pos, 1.0 - fused_pos], axis=-1)
     if config.temperature is not None:
         # apply_temperature 期望 logits：概率先取 log（clip 防 -inf），

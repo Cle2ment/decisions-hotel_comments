@@ -123,14 +123,20 @@ class StubBaseline:
 
 
 def make_fusion(
-    pipeline=None, temperature=None, laya_weight=W_LAYA, baseline_weight=W_BASE
+    pipeline=None,
+    temperature=None,
+    laya_weight=W_LAYA,
+    baseline_weight=W_BASE,
+    method="weighted_probability",
+    confidence_threshold=None,
 ):
     config = FusionConfig(
-        method="weighted_probability",
+        method=method,
         laya_weight=laya_weight,
         baseline_weight=baseline_weight,
         baseline_model="stub.joblib",
         temperature=temperature,
+        confidence_threshold=confidence_threshold,
     )
     return FusedBaseline(config=config, pipeline=pipeline or StubBaseline())
 
@@ -445,6 +451,7 @@ def test_fusion_metadata_records_weights_and_temperature():
         "baseline_weight": 0.1,
         "baseline_model": "b.joblib",
         "temperature": FUSION_TEMPERATURE,
+        "confidence_threshold": None,
     }
 
 
@@ -502,6 +509,225 @@ def test_fuse_probs_rejects_bad_shapes_and_ranges():
         fuse_probs(np.zeros((2, 2)), np.array([0.5]), fusion.config)
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
         fuse_probs(np.zeros((1, 2)), np.array([1.5]), fusion.config)
+
+
+# ---------------------------------------------------------------- confidence_fallback
+
+
+def cf_config_dict(threshold=0.9, **extra):
+    fusion = {
+        "method": "confidence_fallback",
+        "laya_weight": 0.9,
+        "baseline_weight": 0.1,
+        "baseline_model": "b.joblib",
+        "confidence_threshold": threshold,
+    }
+    fusion.update(extra)
+    return {"fusion": fusion}
+
+
+def test_validate_confidence_fallback_valid():
+    cfg = validate_fusion_config(cf_config_dict(0.9))
+    assert cfg is not None
+    assert cfg.method == "confidence_fallback"
+    assert cfg.confidence_threshold == pytest.approx(0.9, rel=1e-12)
+    # 权重字段保留（metadata/兼容），即使计算不依赖
+    assert cfg.laya_weight == 0.9 and cfg.baseline_weight == 0.1
+
+
+@pytest.mark.parametrize(
+    "threshold, exc",
+    [
+        (None, ValueError),  # 缺失
+        (0, ValueError),
+        (1, ValueError),
+        (-0.1, ValueError),
+        (1.5, ValueError),
+        (float("nan"), ValueError),
+        ("0.9", TypeError),
+        (True, TypeError),
+    ],
+)
+def test_validate_confidence_fallback_rejects_bad_threshold(threshold, exc):
+    raw = cf_config_dict()["fusion"]
+    if threshold is None:
+        del raw["confidence_threshold"]
+    else:
+        raw["confidence_threshold"] = threshold
+    with pytest.raises(exc, match="confidence_threshold"):
+        validate_fusion_config({"fusion": raw})
+
+
+def test_validate_weighted_probability_rejects_confidence_threshold():
+    """weighted_probability 不接受 confidence_threshold（行为与扩展前一致）。"""
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        validate_fusion_config(
+            {
+                "fusion": {
+                    "method": "weighted_probability",
+                    "laya_weight": 0.9,
+                    "baseline_weight": 0.1,
+                    "baseline_model": "b.joblib",
+                    "confidence_threshold": 0.9,
+                }
+            }
+        )
+
+
+def test_fuse_probs_confidence_fallback_above_below_and_at_threshold():
+    """阈值上走 Laya、阈值下走 baseline、恰好等于阈值走 Laya。"""
+    fusion = make_fusion(method="confidence_fallback", confidence_threshold=0.9)
+    laya = np.array(
+        [
+            [0.95, 0.05],  # conf 0.95 >= 0.9 → Laya
+            [0.6, 0.4],  # conf 0.6 < 0.9 → baseline
+            [0.9, 0.1],  # conf 恰等于阈值 → 不严格小于 → Laya
+            [0.2, 0.8],  # conf 0.8 < 0.9 → baseline（负向高置信也回退）
+        ]
+    )
+    base = np.array([0.3, 0.3, 0.3, 0.3])
+    out = fuse_probs(laya, base, fusion.config)
+    np.testing.assert_allclose(out[:, 0], [0.95, 0.3, 0.9, 0.3], rtol=1e-12)
+    np.testing.assert_allclose(out[:, 1], 1.0 - out[:, 0])
+    np.testing.assert_allclose(out.sum(axis=-1), 1.0, rtol=1e-12)
+
+
+def test_fuse_probs_confidence_fallback_ignores_weights():
+    """confidence_fallback 计算不依赖权重：不同权重结果完全一致。"""
+    laya = np.array([[0.95, 0.05], [0.6, 0.4]])
+    base = np.array([0.3, 0.3])
+    a = fuse_probs(
+        laya,
+        base,
+        make_fusion(
+            method="confidence_fallback",
+            confidence_threshold=0.9,
+            laya_weight=0.9,
+            baseline_weight=0.1,
+        ).config,
+    )
+    b = fuse_probs(
+        laya,
+        base,
+        make_fusion(
+            method="confidence_fallback",
+            confidence_threshold=0.9,
+            laya_weight=0.2,
+            baseline_weight=0.8,
+        ).config,
+    )
+    np.testing.assert_array_equal(a, b)
+
+
+def test_fuse_probs_confidence_fallback_with_temperature_uses_log_probs():
+    """confidence_fallback 含 temperature 时沿用 log 概率温度缩放。"""
+    fusion = make_fusion(
+        method="confidence_fallback",
+        confidence_threshold=0.9,
+        temperature=FUSION_TEMPERATURE,
+    )
+    laya = np.array([[0.95, 0.05], [0.6, 0.4]])
+    base = np.array([0.3, 0.3])
+    out = fuse_probs(laya, base, fusion.config)
+    np.testing.assert_allclose(
+        out[0], ref_fused_with_temperature(0.95, FUSION_TEMPERATURE)[0], rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        out[1], ref_fused_with_temperature(0.3, FUSION_TEMPERATURE)[0], rtol=1e-12
+    )
+    # T<1：被选中的概率置信度不得下降
+    assert out[0, 0] > 0.95 and out[1, 0] < 0.3
+
+
+def test_predict_with_fallback_timed_confidence_fallback_mixed_input():
+    """predict 路径：空评论 confidence=0.5 自然回退 baseline，耗时含 baseline。"""
+    agent = FakeAgent()
+    stub = StubBaseline(prob=0.3)
+    fusion = make_fusion(
+        pipeline=stub, method="confidence_fallback", confidence_threshold=0.9
+    )
+    reviews = ["好", "", "差"]
+    probs, preds, mask, latencies = predict_with_fallback_timed(
+        agent, reviews, TEMPERATURE, HEAD_MAX_LEN, MAX_LEN, fusion=fusion
+    )
+    assert mask.tolist() == [False, True, False]
+    assert agent.model.calls == 2  # 空行不送模型
+    # 假模型 conf=P_HIGH≈0.9975 ≥ 0.9 → 非空行采用 Laya 原概率（非加权）
+    np.testing.assert_allclose(probs[[0, 2], 0], [P_HIGH, P_HIGH], rtol=1e-9)
+    # 空行回退：Laya 0.5 的 confidence=0.5 < 0.9 → 采用 baseline 概率
+    assert probs[1, 0] == pytest.approx(0.3, rel=1e-12)
+    assert latencies[1] == 0.0
+    assert all(ms > 0 for ms in latencies[[0, 2]])
+    np.testing.assert_array_equal(preds, [1, 0, 1])
+
+
+def test_predict_confidence_fallback_default_weighted_unchanged():
+    """同输入下 weighted_probability 结果与扩展前口径一致（加权，非回退）。"""
+    agent = FakeAgent()
+    fusion = make_fusion()  # weighted, 0.9/0.1
+    probs, _, _, _ = predict_with_fallback_timed(
+        agent, ["好"], TEMPERATURE, HEAD_MAX_LEN, MAX_LEN, fusion=fusion
+    )
+    np.testing.assert_allclose(probs[0, 0], W_LAYA * P_HIGH + W_BASE * 0.3, rtol=1e-9)
+
+
+def test_evaluate_split_confidence_fallback_metadata_and_fallback(tmp_path):
+    pipe, model_path = make_tiny_pipeline(tmp_path)
+    agent = FakeAgent()
+    split_csv = tmp_path / "split_cf.csv"
+    pd.DataFrame(
+        [("s1", "房间不错", 1), ("s2", "", 0)],
+        columns=["id", "review", "label"],
+    ).to_csv(split_csv, index=False, encoding="utf-8")
+    cfg = fusion_run_config(model_path)
+    cfg["fusion"]["method"] = "confidence_fallback"
+    cfg["fusion"]["confidence_threshold"] = 0.9
+    metrics = evaluate_split(
+        agent,
+        cfg,
+        TEMPERATURE,
+        0.5,
+        split_csv,
+        tmp_path / "out_cf",
+        "validation",
+    )
+    meta = metrics["metadata"]
+    assert meta["fusion"]["method"] == "confidence_fallback"
+    assert meta["fusion"]["confidence_threshold"] == pytest.approx(0.9, rel=1e-12)
+    assert meta["fusion"]["laya_weight"] == W_LAYA  # 权重仍记录
+    pred = pd.read_csv(tmp_path / "out_cf" / "validation_predictions.csv").set_index(
+        "id"
+    )
+    # 非空行 conf≈0.9975 ≥ 0.9 → Laya 原概率
+    assert pred.loc["s1", "prob_positive"] == pytest.approx(round(P_HIGH, 6), abs=1e-9)
+    assert pred.loc["s1", "latency_ms"] > 0
+    # 空行 confidence=0.5 < 0.9 → baseline 概率
+    base_empty = float(baseline.predict_proba_positive(pipe, [""])[0])
+    assert pred.loc["s2", "prob_positive"] == pytest.approx(
+        round(base_empty, 6), abs=1e-9
+    )
+    assert pred.loc["s2", "latency_ms"] == 0.0
+
+
+def test_evaluate_split_confidence_fallback_rejects_missing_threshold(tmp_path):
+    _, model_path = make_tiny_pipeline(tmp_path)
+    agent = FakeAgent()
+    split_csv = tmp_path / "split_cf_bad.csv"
+    pd.DataFrame([("s1", "好", 1)], columns=["id", "review", "label"]).to_csv(
+        split_csv, index=False, encoding="utf-8"
+    )
+    cfg = fusion_run_config(model_path)
+    cfg["fusion"]["method"] = "confidence_fallback"  # 未给 confidence_threshold
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        evaluate_split(
+            agent,
+            cfg,
+            TEMPERATURE,
+            0.5,
+            split_csv,
+            tmp_path / "out_cf_bad",
+            "validation",
+        )
 
 
 # ---------------------------------------------------------------- predict 路径
@@ -614,6 +840,7 @@ def test_evaluate_split_with_fusion_records_metadata_and_fuses_fallback(tmp_path
         "baseline_weight": W_BASE,
         "baseline_model": str(model_path),
         "temperature": None,
+        "confidence_threshold": None,
     }
     assert "baseline" in meta["latency_scope"]
     pred = pd.read_csv(tmp_path / "out" / "validation_predictions.csv").set_index("id")
