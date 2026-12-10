@@ -17,6 +17,13 @@
 保存为 ``<out-dir>/isotonic_folds.joblib``（list，预测时逐模型取均值）；
 OOF 指标仍来自各折留出样本，不用全量数据的平均输出冒充 OOF。
 
+``--repeats N``（默认 1，保持原行为）启用重复分层交叉：第 i 次重复用
+``seed + i * 1009`` 派生种子重新划分分层折，每组拟合 folds 个 bagged 模型，
+合并保存为 ``<out-dir>/isotonic_repeated.joblib``（扁平 list，预测时对全部
+``repeats * folds`` 个模型取均值）。OOF 按 repeat 分别计算指标，
+``metrics.json`` 记录各 repeat 结果（``oof_calibrated_repeats``）与均值/std
+汇总（``oof_calibrated_summary``）；``config.json`` 记录 repeats/seeds/bagged。
+
 禁止在 test 预测上运行：输入文件名（主名）含 "test" 直接拒绝。
 """
 
@@ -46,7 +53,19 @@ def main() -> int:
         help="按与 OOF 相同的分层折拟合 folds 个模型取均值（降方差），"
         "保存 isotonic_folds.joblib；默认 full 单模型行为不变",
     )
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="重复分层交叉次数（默认 1，保持原行为）；>1 时第 i 次重复用 "
+        "seed + i*1009 派生种子重新划分分层折，每组拟合 folds 个 bagged "
+        "模型，合并保存 isotonic_repeated.joblib，OOF 按 repeat 记录指标",
+    )
     args = parser.parse_args()
+
+    if args.repeats < 1:
+        print(f"--repeats 必须 >= 1，得到 {args.repeats}", file=sys.stderr)
+        return 2
 
     pred_path = Path(args.predictions)
     if "test" in pred_path.stem.lower():
@@ -59,12 +78,16 @@ def main() -> int:
         print(f"预测文件不存在: {pred_path}", file=sys.stderr)
         return 2
 
+    import numpy as np
     import pandas as pd
 
     from hotel_sentiment.calibration import (
         fit_isotonic,
         fit_isotonic_bagged,
+        fit_isotonic_repeated,
         isotonic_oof_probs,
+        isotonic_oof_probs_repeated,
+        repeat_seed,
         save_isotonic,
     )
     from hotel_sentiment.metrics import compute_metrics
@@ -77,23 +100,61 @@ def main() -> int:
     labels = df["label"].astype(int).tolist()
     probs = df["prob_positive"].astype(float).to_numpy()
 
-    # OOF 指标始终来自各折留出样本（与 bagged 无关，不用全量平均冒充 OOF）
-    oof = isotonic_oof_probs(probs, labels, n_splits=args.folds, seed=args.seed)
     raw_metrics = compute_metrics(labels, probs)
-    oof_metrics = compute_metrics(labels, oof)
+    seeds = [repeat_seed(args.seed, r) for r in range(args.repeats)]
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    if args.bagged:
-        model = fit_isotonic_bagged(probs, labels, n_splits=args.folds, seed=args.seed)
-        model_path = save_isotonic(model, out_dir / "isotonic_folds.joblib")
-        fit_scope = (
-            "stratified_fold_models（bagging：每折 train split 一个模型，预测取均值）"
-        )
+
+    repeated_metrics = None
+    if args.repeats == 1:
+        # OOF 指标始终来自各折留出样本（与 bagged 无关，不用全量平均冒充 OOF）
+        oof = isotonic_oof_probs(probs, labels, n_splits=args.folds, seed=args.seed)
+        oof_metrics = compute_metrics(labels, oof)
+        if args.bagged:
+            model = fit_isotonic_bagged(
+                probs, labels, n_splits=args.folds, seed=args.seed
+            )
+            model_path = save_isotonic(model, out_dir / "isotonic_folds.joblib")
+            fit_scope = "stratified_fold_models（bagging：每折 train split 一个模型，预测取均值）"
+        else:
+            model = fit_isotonic(probs, labels)  # 最终在全部 validation 上拟合
+            model_path = save_isotonic(model, out_dir / "isotonic.joblib")
+            fit_scope = (
+                "full_validation（OOF 仅用于评估；最终模型用全部 validation 拟合）"
+            )
     else:
-        model = fit_isotonic(probs, labels)  # 最终在全部 validation 上拟合
-        model_path = save_isotonic(model, out_dir / "isotonic.joblib")
-        fit_scope = "full_validation（OOF 仅用于评估；最终模型用全部 validation 拟合）"
+        # 重复分层交叉：每次重复用派生种子重新划分分层折，OOF 按 repeat 分别计算
+        oof_list = isotonic_oof_probs_repeated(
+            probs, labels, n_splits=args.folds, seed=args.seed, repeats=args.repeats
+        )
+        repeated_metrics = [
+            {"repeat": r, "seed": seed, **compute_metrics(labels, oof)}
+            for r, (seed, oof) in enumerate(zip(seeds, oof_list, strict=True))
+        ]
+        summary_keys = (
+            "accuracy",
+            "macro_f1",
+            "negative_recall",
+            "positive_recall",
+            "ece",
+        )
+        oof_summary = {
+            key: {
+                "mean": float(np.mean([m[key] for m in repeated_metrics])),
+                "std": float(np.std([m[key] for m in repeated_metrics], ddof=1)),
+            }
+            for key in summary_keys
+        }
+        model = fit_isotonic_repeated(
+            probs, labels, n_splits=args.folds, seed=args.seed, repeats=args.repeats
+        )
+        model_path = save_isotonic(model, out_dir / "isotonic_repeated.joblib")
+        fit_scope = (
+            f"repeated_stratified_fold_models（{args.repeats} 组派生种子分层折，"
+            f"每组 {args.folds} 个 bagged 模型，预测取全部 "
+            f"{args.repeats * args.folds} 个模型均值）"
+        )
 
     config = {
         "method": "isotonic",
@@ -102,6 +163,8 @@ def main() -> int:
         "n_samples": len(df),
         "folds": args.folds,
         "seed": args.seed,
+        "repeats": args.repeats,
+        "seeds": seeds,
         "bagged": bool(args.bagged),
         "fit_scope": fit_scope,
     }
@@ -111,9 +174,13 @@ def main() -> int:
     metrics = {
         "config": config,
         "oof_raw": raw_metrics,
-        "oof_calibrated": oof_metrics,
-        "artifacts": {"model": str(model_path)},
     }
+    if repeated_metrics is None:
+        metrics["oof_calibrated"] = oof_metrics
+    else:
+        metrics["oof_calibrated_repeats"] = repeated_metrics
+        metrics["oof_calibrated_summary"] = oof_summary
+    metrics["artifacts"] = {"model": str(model_path)}
     with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
         json.dump(metrics, f, ensure_ascii=False, indent=2)
         f.write("\n")
@@ -122,10 +189,25 @@ def main() -> int:
         f"[oof-raw] acc={raw_metrics['accuracy']:.4f} "
         f"macro_f1={raw_metrics['macro_f1']:.4f} ece={raw_metrics['ece']:.4f}"
     )
-    print(
-        f"[oof-isotonic] acc={oof_metrics['accuracy']:.4f} "
-        f"macro_f1={oof_metrics['macro_f1']:.4f} ece={oof_metrics['ece']:.4f}"
-    )
+    if repeated_metrics is None:
+        print(
+            f"[oof-isotonic] acc={oof_metrics['accuracy']:.4f} "
+            f"macro_f1={oof_metrics['macro_f1']:.4f} ece={oof_metrics['ece']:.4f}"
+        )
+    else:
+        for m in repeated_metrics:
+            print(
+                f"[oof-isotonic r{m['repeat']} seed={m['seed']}] "
+                f"acc={m['accuracy']:.4f} macro_f1={m['macro_f1']:.4f} "
+                f"ece={m['ece']:.4f}"
+            )
+        s = oof_summary
+        print(
+            f"[oof-isotonic mean±std over {args.repeats} repeats] "
+            f"acc={s['accuracy']['mean']:.4f}±{s['accuracy']['std']:.4f} "
+            f"macro_f1={s['macro_f1']['mean']:.4f}±{s['macro_f1']['std']:.4f} "
+            f"ece={s['ece']['mean']:.4f}±{s['ece']['std']:.4f}"
+        )
     print(f"model={model_path}")
     print("FIT ISOTONIC OK")
     return 0

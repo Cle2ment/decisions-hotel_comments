@@ -15,8 +15,11 @@ from hotel_sentiment.calibration import (
     apply_isotonic,
     fit_isotonic,
     fit_isotonic_bagged,
+    fit_isotonic_repeated,
     isotonic_oof_probs,
+    isotonic_oof_probs_repeated,
     load_isotonic,
+    repeat_seed,
     save_isotonic,
 )
 
@@ -202,6 +205,82 @@ def test_isotonic_oof_probs_rejects_insufficient_class_count():
         isotonic_oof_probs(probs, labels, n_splits=5)
 
 
+# ---------------------------------------------------------------- 重复分层交叉
+
+
+def test_repeat_seed_derivation():
+    """派生种子 = base_seed + repeat_index * 1009；repeat 0 即 base seed。"""
+    assert repeat_seed(42, 0) == 42
+    assert repeat_seed(42, 1) == 42 + 1009
+    assert repeat_seed(42, 4) == 42 + 4 * 1009
+    assert repeat_seed(7, 3) == 7 + 3 * 1009
+    with pytest.raises(ValueError, match="repeat_index"):
+        repeat_seed(42, -1)
+    with pytest.raises(TypeError, match="repeat_index"):
+        repeat_seed(42, True)
+    with pytest.raises(TypeError, match="repeat_index"):
+        repeat_seed(42, 1.5)  # ty: ignore[invalid-argument-type]
+
+
+def test_fit_isotonic_repeated_matches_per_repeat_bagged():
+    """重复拟合 = 各派生种子 bagged 模型的扁平合并；repeats=1 与 bagged 一致。"""
+    probs, labels = sample_data(n_per_class=8)
+    models = fit_isotonic_repeated(probs, labels, n_splits=4, seed=42, repeats=3)
+    assert len(models) == 12
+    expected = []
+    for r in range(3):
+        expected.extend(
+            fit_isotonic_bagged(probs, labels, n_splits=4, seed=repeat_seed(42, r))
+        )
+    grid = np.linspace(0.0, 1.0, 11)
+    for m, ref in zip(models, expected):
+        np.testing.assert_allclose(m.predict(grid), ref.predict(grid), rtol=1e-12)
+    # 列表预测 = 全部 repeats*folds 个模型的均值
+    manual = np.clip(np.mean([m.predict(grid) for m in expected], axis=0), 0.0, 1.0)
+    np.testing.assert_allclose(apply_isotonic(models, grid), manual, rtol=1e-12)
+    # repeats=1 与单次 bagged 完全一致（默认行为不变）
+    single = fit_isotonic_repeated(probs, labels, n_splits=4, seed=42, repeats=1)
+    ref = fit_isotonic_bagged(probs, labels, n_splits=4, seed=42)
+    assert len(single) == len(ref)
+    for a, b in zip(single, ref):
+        np.testing.assert_allclose(a.predict(grid), b.predict(grid), rtol=1e-12)
+
+
+def test_fit_isotonic_repeated_rejects_bad_repeats():
+    probs, labels = sample_data(n_per_class=8)
+    for bad in (0, -2):
+        with pytest.raises(ValueError, match="repeats"):
+            fit_isotonic_repeated(probs, labels, n_splits=4, repeats=bad)
+    for bad in (True, 1.5):
+        with pytest.raises(TypeError, match="repeats"):
+            fit_isotonic_repeated(
+                probs,
+                labels,
+                n_splits=4,
+                repeats=bad,  # ty: ignore[invalid-argument-type]
+            )
+
+
+def test_isotonic_oof_probs_repeated_per_repeat_matches_single():
+    """每个 repeat 的 OOF 与对应派生种子的单次 OOF 完全一致。"""
+    probs, labels = sample_data(n_per_class=8)
+    oofs = isotonic_oof_probs_repeated(probs, labels, n_splits=4, seed=42, repeats=3)
+    assert len(oofs) == 3
+    for r, oof in enumerate(oofs):
+        ref = isotonic_oof_probs(probs, labels, n_splits=4, seed=repeat_seed(42, r))
+        np.testing.assert_array_equal(oof, ref)
+        assert np.all((0.0 <= oof) & (oof <= 1.0))
+        assert not np.isnan(oof).any()
+    # repeats=1 与单次 OOF 一致（默认行为不变）
+    single = isotonic_oof_probs_repeated(probs, labels, n_splits=4, seed=42, repeats=1)
+    assert len(single) == 1
+    np.testing.assert_array_equal(
+        single[0], isotonic_oof_probs(probs, labels, n_splits=4, seed=42)
+    )
+    # 不同派生种子给出不同折划分
+    assert not np.array_equal(oofs[0], oofs[1])
+
+
 # ---------------------------------------------------------------- fit 脚本
 
 
@@ -308,6 +387,131 @@ def test_fit_script_bagged_writes_fold_models_and_config(tmp_path):
     for section in ("oof_raw", "oof_calibrated"):
         for key in ("accuracy", "macro_f1", "ece"):
             assert key in metrics[section]
+
+
+def test_fit_script_default_repeats_one_unchanged(tmp_path):
+    """默认 --repeats 1：产物与指标结构保持原行为（单次 OOF + 单模型）。"""
+    pred_csv = write_predictions_csv(tmp_path)
+    out_dir = tmp_path / "out_default"
+    result = run_script(
+        "--predictions", str(pred_csv), "--out-dir", str(out_dir), "--folds", "4"
+    )
+    assert result.returncode == 0, result.stderr
+    assert (out_dir / "isotonic.joblib").exists()
+    assert not (out_dir / "isotonic_folds.joblib").exists()
+    assert not (out_dir / "isotonic_repeated.joblib").exists()
+    config = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert config["repeats"] == 1
+    assert config["seed"] == 42
+    assert config["seeds"] == [42]
+    metrics = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert "oof_calibrated" in metrics
+    assert "oof_calibrated_repeats" not in metrics
+    assert "oof_calibrated_summary" not in metrics
+
+
+def test_fit_script_repeated_writes_merged_models_and_summary(tmp_path):
+    """--repeats 3：合并 12 个模型，metrics 记录各 repeat 与均值/std 汇总。"""
+    from hotel_sentiment.metrics import compute_metrics
+
+    pred_csv = write_predictions_csv(tmp_path)
+    out_dir = tmp_path / "out_repeated"
+    result = run_script(
+        "--predictions",
+        str(pred_csv),
+        "--out-dir",
+        str(out_dir),
+        "--folds",
+        "4",
+        "--repeats",
+        "3",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "FIT ISOTONIC OK" in result.stdout
+
+    rep_path = out_dir / "isotonic_repeated.joblib"
+    assert rep_path.exists()
+    assert not (out_dir / "isotonic.joblib").exists()  # 重复模式不产单模型文件
+    assert not (out_dir / "isotonic_folds.joblib").exists()  # 也不产单次 bagged 文件
+    models = load_isotonic(rep_path)
+    assert isinstance(models, list) and len(models) == 12
+    grid = np.linspace(0.0, 1.0, 11)
+    out = apply_isotonic(models, grid)  # 扁平列表直接可用于推理路径
+    assert np.all((0.0 <= out) & (out <= 1.0))
+
+    config = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert config["repeats"] == 3
+    assert config["seed"] == 42
+    assert config["seeds"] == [42, 42 + 1009, 42 + 2 * 1009]
+    assert config["bagged"] is False  # 显式 flag 如实记录（重复模式内部即 bagged）
+    assert config["folds"] == 4
+
+    metrics = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert "oof_calibrated" not in metrics  # 重复模式不用单次 OOF 冒充汇总
+    repeats = metrics["oof_calibrated_repeats"]
+    assert len(repeats) == 3
+    assert [m["seed"] for m in repeats] == config["seeds"]
+    assert [m["repeat"] for m in repeats] == [0, 1, 2]
+    for m in repeats:
+        for key in (
+            "accuracy",
+            "macro_f1",
+            "negative_recall",
+            "positive_recall",
+            "ece",
+        ):
+            assert key in m, key
+        assert 0.0 <= m["ece"] <= 1.0
+    summary = metrics["oof_calibrated_summary"]
+    for key in ("accuracy", "macro_f1", "negative_recall", "positive_recall", "ece"):
+        values = [m[key] for m in repeats]
+        assert summary[key]["mean"] == pytest.approx(float(np.mean(values)), abs=1e-12)
+        assert summary[key]["std"] == pytest.approx(
+            float(np.std(values, ddof=1)), abs=1e-12
+        )
+    assert metrics["artifacts"]["model"].endswith("isotonic_repeated.joblib")
+
+    # 与库函数逐 repeat 复算一致（同一输入 CSV 的 probs/labels）
+    probs, labels = sample_data(n_per_class=8)
+    ref_oofs = isotonic_oof_probs_repeated(
+        probs, labels, n_splits=4, seed=42, repeats=3
+    )
+    for m, oof in zip(repeats, ref_oofs):
+        ref = compute_metrics(labels, oof)
+        assert m["ece"] == pytest.approx(ref["ece"], abs=1e-12)
+        assert m["macro_f1"] == pytest.approx(ref["macro_f1"], abs=1e-12)
+        assert m["accuracy"] == pytest.approx(ref["accuracy"], abs=1e-12)
+
+
+def test_fit_script_repeated_rejects_test_path(tmp_path):
+    """重复模式同样在 test 文件名上直接拒绝，且不产生任何产物。"""
+    pred_csv = write_predictions_csv(tmp_path, name="test_predictions.csv")
+    result = run_script(
+        "--predictions",
+        str(pred_csv),
+        "--out-dir",
+        str(tmp_path / "o"),
+        "--repeats",
+        "3",
+    )
+    assert result.returncode == 2
+    assert "test" in result.stderr
+    assert not (tmp_path / "o").exists()
+
+
+def test_fit_script_rejects_bad_repeats(tmp_path):
+    pred_csv = write_predictions_csv(tmp_path)
+    result = run_script(
+        "--predictions",
+        str(pred_csv),
+        "--out-dir",
+        str(tmp_path / "o"),
+        "--repeats",
+        "0",
+    )
+    assert result.returncode == 2
+    assert "repeats" in result.stderr
+    assert not (tmp_path / "o").exists()
 
 
 def test_fit_script_rejects_test_path(tmp_path):

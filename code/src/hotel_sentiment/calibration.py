@@ -282,6 +282,74 @@ def fit_isotonic_bagged(
     return models
 
 
+# ---------------------------------------------------------------- 重复分层交叉 isotonic
+
+_REPEAT_SEED_STRIDE = 1009  # 第 i 次重复的派生种子：base_seed + i * 1009
+
+
+def repeat_seed(base_seed: int, repeat_index: int) -> int:
+    """派生第 ``repeat_index`` 次重复的分层折种子：``base_seed + repeat_index * 1009``。
+
+    ``repeat_index=0`` 时返回 ``base_seed``，因此单次（repeats=1）行为与
+    原有 ``seed`` 完全一致。
+    """
+    if isinstance(repeat_index, bool) or not isinstance(
+        repeat_index, (int, np.integer)
+    ):
+        raise TypeError(f"repeat_index 必须为整数，得到 {repeat_index!r}")
+    if repeat_index < 0:
+        raise ValueError(f"repeat_index 必须 >= 0，得到 {repeat_index}")
+    return int(base_seed) + int(repeat_index) * _REPEAT_SEED_STRIDE
+
+
+def _validate_repeats(repeats) -> int:
+    if isinstance(repeats, bool) or not isinstance(repeats, (int, np.integer)):
+        raise TypeError(f"repeats 必须为整数，得到 {repeats!r}")
+    if repeats < 1:
+        raise ValueError(f"repeats 必须 >= 1，得到 {repeats}")
+    return int(repeats)
+
+
+def isotonic_oof_probs_repeated(
+    prob_positive, labels, n_splits: int = 5, seed: int = 42, repeats: int = 1
+) -> list[np.ndarray]:
+    """重复分层交叉 OOF：``repeats`` 组派生种子各计算一次 OOF 校准概率。
+
+    第 i 次重复使用 ``repeat_seed(seed, i)`` 派生的分层折；返回长度
+    ``repeats`` 的列表，每个元素与输入等长。``repeats=1`` 时等价于
+    ``[isotonic_oof_probs(..., seed=seed)]``，原单次 OOF 口径不变。
+    只能用 validation 计算，禁止接触 test。
+    """
+    repeats = _validate_repeats(repeats)
+    return [
+        isotonic_oof_probs(
+            prob_positive, labels, n_splits=n_splits, seed=repeat_seed(seed, r)
+        )
+        for r in range(repeats)
+    ]
+
+
+def fit_isotonic_repeated(
+    prob_positive, labels, n_splits: int = 5, seed: int = 42, repeats: int = 1
+) -> list:
+    """重复分层交叉 bagged isotonic：每组派生种子拟合 n_splits 个模型并合并。
+
+    返回扁平模型列表，长度 ``repeats * n_splits``；预测由 ``apply_isotonic``
+    对全部模型取均值（降低单组折划分的方差）。``repeats=1`` 时与
+    ``fit_isotonic_bagged(..., seed=seed)`` 完全一致。只能在 validation 上
+    拟合，禁止接触 test。
+    """
+    repeats = _validate_repeats(repeats)
+    models = []
+    for r in range(repeats):
+        models.extend(
+            fit_isotonic_bagged(
+                prob_positive, labels, n_splits=n_splits, seed=repeat_seed(seed, r)
+            )
+        )
+    return models
+
+
 def save_isotonic(model, path: str | Path) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
