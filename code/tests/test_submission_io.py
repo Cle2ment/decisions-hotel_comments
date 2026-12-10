@@ -9,8 +9,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from hotel_sentiment import submission_io
-from hotel_sentiment.metrics import compute_metrics
+import submission_io
+from metrics import compute_metrics
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
@@ -191,7 +191,7 @@ def test_prob_positive_from_pred_conf():
 
 def test_prob_positive_tie_keeps_pred_label_and_confidence():
     """pred=0/conf=0.5 平局：还原 p 严格 <0.5 判 0，置信度恰为 0.5 不变。"""
-    from hotel_sentiment.metrics import predict_labels
+    from metrics import predict_labels
 
     p = submission_io.prob_positive_from_pred_conf([0], [0.5])
     assert p[0] < 0.5

@@ -7,8 +7,8 @@ import pandas as pd
 import pytest
 import torch
 
-from hotel_sentiment.evaluate import ROW_COLUMNS, build_row
-from hotel_sentiment.metrics import predict_labels
+from evaluate import ROW_COLUMNS, build_row
+from metrics import predict_labels
 
 
 def test_build_row_fields_and_columns():
@@ -96,9 +96,9 @@ def _p_high() -> float:
 
 def test_evaluate_rows_dual_order_merged_forward_with_fusion():
     """双顺序合并前向 + fusion：每条评论 1 次 batch=2 前向，概率按权重融合。"""
-    from hotel_sentiment.evaluate import evaluate_rows
-    from hotel_sentiment.fusion import FusedBaseline, FusionConfig
-    from hotel_sentiment.predict import OPTION_ORDER_AVERAGE_CURRENT_REVERSED
+    from evaluate import evaluate_rows
+    from fusion import FusedBaseline, FusionConfig
+    from predict import OPTION_ORDER_AVERAGE_CURRENT_REVERSED
 
     z = np.array([3.0, -3.0]) - 3.0
     e = np.exp(z)
@@ -133,13 +133,13 @@ def test_evaluate_rows_dual_order_merged_forward_with_fusion():
 
 def test_evaluate_split_with_isotonic_calibration(tmp_path):
     """evaluate 路径：fusion 配置 isotonic 校准器，非空行与空回退均校准，metadata 记录。"""
-    from hotel_sentiment import baseline
-    from hotel_sentiment.calibration import (
+    import baseline
+    from calibration import (
         apply_isotonic,
         fit_isotonic,
         save_isotonic,
     )
-    from hotel_sentiment.evaluate import evaluate_split
+    from evaluate import evaluate_split
 
     pipe = baseline.train(
         ["房间干净服务好", "太差了再也不来", "位置方便卫生好", "脏乱差投诉"],
@@ -204,8 +204,8 @@ def test_evaluate_split_with_isotonic_calibration(tmp_path):
 
 def test_evaluate_split_rejects_invalid_calibration_config(tmp_path):
     """非法 calibration_method 在 evaluate 路径同样被拒绝。"""
-    from hotel_sentiment import baseline
-    from hotel_sentiment.evaluate import evaluate_split
+    import baseline
+    from evaluate import evaluate_split
 
     pipe = baseline.train(["好", "差"], [1, 0], seed=0)
     base_path = baseline.save_model(pipe, tmp_path / "baseline.joblib")

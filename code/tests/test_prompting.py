@@ -5,9 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from hotel_sentiment.metrics import compute_metrics, predict_labels
-from hotel_sentiment.modeling import SENTIMENT_QUESTION
-from hotel_sentiment.prompting import (
+from metrics import compute_metrics, predict_labels
+from modeling import SENTIMENT_QUESTION
+from prompting import (
     QUESTION_CONCISE,
     QUESTION_CURRENT,
     QUESTION_CURRENT_REVERSED,

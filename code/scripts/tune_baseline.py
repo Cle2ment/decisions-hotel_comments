@@ -23,7 +23,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from hotel_sentiment.metrics import DEFAULT_N_BINS, DEFAULT_THRESHOLD
+from metrics import DEFAULT_N_BINS, DEFAULT_THRESHOLD
 
 DEFAULT_SEED = 42
 DEFAULT_DATA_DIR = Path("artifacts/data")
@@ -71,7 +71,7 @@ def _load_split(data_dir: Path, name: str) -> pd.DataFrame:
 
 def _reuse_a(reuse_dir: Path, cand_dir: Path, n_bins: int, threshold: float) -> dict:
     """复用 Pass 1 候选 A 产物：拷贝模型与 validation 预测，复算统一口径指标。"""
-    from hotel_sentiment.metrics import compute_metrics
+    from metrics import compute_metrics
 
     src_pred = reuse_dir / "validation_predictions.csv"
     src_model = reuse_dir / "baseline_tfidf_logreg.joblib"
@@ -104,7 +104,7 @@ def evaluate_candidate(
     measure_latency: bool,
 ) -> dict:
     """训练单个候选并在 validation 上评估（不接触 test）。"""
-    from hotel_sentiment.baseline import run_validation, save_model, train
+    from baseline import run_validation, save_model, train
 
     cand_dir = output_dir / name
     cand_dir.mkdir(parents=True, exist_ok=True)

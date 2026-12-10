@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from hotel_sentiment.calibration import (
+from calibration import (
     PlattCalibrator,
     apply_isotonic,
     fit_platt,
@@ -56,7 +56,7 @@ def test_platt_fit_predict_monotone_bounded_and_matches_manual_lr():
     np.testing.assert_allclose(out[-1], model.predict([1.0])[0], rtol=1e-12)
 
     # 独立参考：logit 变换后拟合同超参 LR
-    from hotel_sentiment.calibration import _logit_clip
+    from calibration import _logit_clip
 
     z = _logit_clip(np.asarray(probs, dtype=np.float64)).reshape(-1, 1)
     lr = LogisticRegression(C=10.0, max_iter=2000, random_state=13).fit(z, labels)
@@ -207,7 +207,7 @@ def test_fit_platt_fallback_script_writes_model_metrics_and_config(tmp_path):
     assert config["n_fallback"] == int((np.maximum(laya_p, 1 - laya_p) < 0.9).sum())
 
     # 与测试侧独立复算一致（对齐 + 仅校准回退行的整体口径）
-    from hotel_sentiment.metrics import compute_metrics
+    from metrics import compute_metrics
 
     conf = np.maximum(laya_p, 1.0 - laya_p)
     mask = conf < 0.9
@@ -264,7 +264,7 @@ def test_fit_platt_fallback_mask_boundary_excludes_conf_eq_threshold(tmp_path):
     assert config["n_fallback"] == 10  # conf=0.9 的 6 行不回退；conf=0.8 的 10 行回退
 
     # 测试侧独立复算：只改 conf<0.9 的行
-    from hotel_sentiment.metrics import compute_metrics
+    from metrics import compute_metrics
 
     mask = np.maximum(laya_p, 1 - laya_p) < 0.9
     oof_sub = platt_oof_probs(base_p[mask], labels[mask], n_splits=5, seed=42)

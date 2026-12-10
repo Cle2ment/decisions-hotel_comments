@@ -9,7 +9,7 @@
 - 否定规则：不 / 没 / 没有 / 无 / 未 / 别 等单字或词，匹配前先遮蔽
   ``NEGATION_EXCLUSIONS`` 中的非否定惯用语（不错、不过、特别、别人、未来等）；
   转折规则：但 / 但是 / 然而 / 不过 / 却 等（转折匹配不遮蔽，"不过" 仍算转折）。
-- 所有指标复用 ``hotel_sentiment.metrics.compute_metrics``，与基线/主模型同口径；
+- 所有指标复用 ``metrics.compute_metrics``，与基线/主模型同口径；
   分片样本过少（默认 < 30 或某类 support 为 0）时 ``sufficient_sample`` 置 False，
   指标仅作参考并在 ``notes`` 中明确标注。
 - 本模块只读取预测 CSV（含逐条 label/prob/prediction），不接触原始数据划分，
@@ -23,7 +23,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from hotel_sentiment.metrics import compute_metrics
+from metrics import compute_metrics
 
 # --- 规则定义（候选规则，非金标） -------------------------------------------------
 

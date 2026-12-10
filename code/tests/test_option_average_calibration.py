@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hotel_sentiment.calibration import (
+from calibration import (
     fit_option_average_temperature,
     option_average_probability,
 )
@@ -125,7 +125,7 @@ def test_real_j_validation_recovers_expected_values():
     """真实 J 数据：恢复温度/平均口径 F1/ECE 与独立分析的期望值一致。"""
     import pandas as pd
 
-    from hotel_sentiment.metrics import expected_calibration_error, macro_f1
+    from metrics import expected_calibration_error, macro_f1
 
     df = pd.read_csv(J_CSV, keep_default_na=False)
     p1 = df["prob_positive_current"].to_numpy(np.float64).copy()

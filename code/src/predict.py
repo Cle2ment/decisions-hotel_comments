@@ -48,23 +48,23 @@ import numpy as np
 import pandas as pd
 import torch
 
-from .calibration import apply_temperature, load_temperature
-from .fusion import (
+from calibration import apply_temperature, load_temperature
+from fusion import (
     FusedBaseline,
     baseline_prob_positive,
     fuse_probs,
     fusion_metadata,
     load_fused_baseline,
 )
-from .metrics import predict_labels
-from .modeling import DEFAULT_HEAD_MAX_LEN, MAX_LEN, load_agent, load_head
-from .prompting import (
+from metrics import predict_labels
+from modeling import DEFAULT_HEAD_MAX_LEN, MAX_LEN, load_agent, load_head
+from prompting import (
     QUESTION_CURRENT,
     QUESTION_CURRENT_REVERSED,
     build_question_items,
     positive_column,
 )
-from .train import build_items, compute_logits
+from train import build_items, compute_logits
 
 if TYPE_CHECKING:
     from laya.agent import Agent
@@ -530,7 +530,7 @@ def predict_csv(
     baseline 加载时间一并计入 meta 的 model_load_sec；tf32=True 或 run
     config ``allow_tf32=true`` 时启用 TF32（默认 FP32 highest 不变）。
     """
-    from .submission_io import build_meta, write_meta, write_submission
+    from submission_io import build_meta, write_meta, write_submission
 
     if topic != 1:
         raise ValueError(f"当前只支持 --topic 1，得到 {topic}")

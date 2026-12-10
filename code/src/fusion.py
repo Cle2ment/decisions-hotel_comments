@@ -53,8 +53,8 @@ from typing import Any
 
 import numpy as np
 
-from .baseline import load_model, predict_proba_positive
-from .calibration import apply_isotonic, apply_temperature, load_isotonic
+from baseline import load_model, predict_proba_positive
+from calibration import apply_isotonic, apply_temperature, load_isotonic
 
 #: 融合方法：正类概率加权平均（默认）。
 FUSION_METHOD_WEIGHTED_PROBABILITY = "weighted_probability"
@@ -98,8 +98,8 @@ FUSION_ALLOWED_KEYS = (
     "calibration_scope",
 )
 
-#: 仓库根（code/src/hotel_sentiment/fusion.py 的上三级），相对 baseline 路径的基准。
-DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
+#: 仓库根（code/src/fusion.py 的上两级），相对 baseline 路径的基准。
+DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 #: 融合概率取 log 前的 clip 下界（apply_temperature 期望 logits，概率须先转 log 概率）。
 _LOG_PROB_EPS = 1e-12

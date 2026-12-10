@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 from laya.train import encode_state, make_item, to_internal
 
-from .modeling import (
+from modeling import (
     ANSWER_TO_LABEL,
     DEFAULT_HEAD_MAX_LEN,
     MAX_LEN,

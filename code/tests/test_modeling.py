@@ -6,7 +6,7 @@ import pytest
 import torch
 from laya.common import DecisionModel
 
-from hotel_sentiment.modeling import (
+from modeling import (
     encoder_fingerprint,
     freeze_encoder,
     head_state_dict,
@@ -92,7 +92,7 @@ def test_head_state_roundtrip_restores_head_only():
 
 def test_option_order_matches_label_mapping():
     """回归：选项顺序 [positive, negative] 与标签 1/0 的映射必须一致。"""
-    from hotel_sentiment.modeling import ANSWER_TO_LABEL, SENTIMENT_QUESTION
+    from modeling import ANSWER_TO_LABEL, SENTIMENT_QUESTION
 
     options = list(SENTIMENT_QUESTION["criteria"].keys())
     assert options == ["positive", "negative"]

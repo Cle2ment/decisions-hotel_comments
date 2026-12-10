@@ -50,12 +50,12 @@ def evaluate_variant(
     target 由 build_question_items 按选项 key 映射（推理时只用其结构，
     不影响前向）；概率列按 positive 的 key 位置取出，不硬编码槽位。
     """
-    from hotel_sentiment.calibration import apply_temperature
-    from hotel_sentiment.prompting import (
+    from calibration import apply_temperature
+    from prompting import (
         build_question_items,
         option_probs_to_prob_positive,
     )
-    from hotel_sentiment.train import compute_logits
+    from train import compute_logits
 
     items, valid, skipped = build_question_items(
         agent.tok,
@@ -103,9 +103,9 @@ def evaluate_split(
     out_dir: Path,
 ) -> dict[str, Any]:
     """评测一个划分（只允许 validation 类划分，test 在上游被拒绝）。"""
-    from hotel_sentiment import prompting
-    from hotel_sentiment.metrics import compute_metrics, predict_labels
-    from hotel_sentiment.predict import (
+    import prompting
+    from metrics import compute_metrics, predict_labels
+    from predict import (
         FALLBACK_PROB_POSITIVE,
         fallback_mask,
         read_prediction_input,
@@ -241,12 +241,12 @@ def main() -> int:
         print("batch-size 必须 >= 1", file=sys.stderr)
         return 2
 
-    from hotel_sentiment import predict as predict_mod
+    import predict as predict_mod
 
     if not args.online:
         predict_mod.enable_offline()
 
-    from hotel_sentiment.modeling import snapshot_dir
+    from modeling import snapshot_dir
 
     snap = snapshot_dir(args.cache_dir)
     if not snap.exists():

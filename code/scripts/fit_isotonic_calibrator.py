@@ -120,7 +120,7 @@ def main() -> int:
     import numpy as np
     import pandas as pd
 
-    from hotel_sentiment.calibration import (
+    from calibration import (
         HistogramCalibrator,
         fit_isotonic,
         fit_isotonic_bagged,
@@ -131,7 +131,7 @@ def main() -> int:
         repeat_seed,
         save_isotonic,
     )
-    from hotel_sentiment.metrics import compute_metrics
+    from metrics import compute_metrics
 
     df = pd.read_csv(pred_path)
     missing = {"label", "prob_positive"} - set(df.columns)

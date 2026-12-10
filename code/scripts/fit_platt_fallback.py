@@ -88,8 +88,8 @@ def main() -> int:
     import numpy as np
     import pandas as pd
 
-    from hotel_sentiment.calibration import fit_platt, platt_oof_probs, save_isotonic
-    from hotel_sentiment.metrics import compute_metrics
+    from calibration import fit_platt, platt_oof_probs, save_isotonic
+    from metrics import compute_metrics
 
     REQUIRED_COLS = {"id", "label", "prob_positive"}
     laya = pd.read_csv(laya_path)

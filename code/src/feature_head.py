@@ -17,8 +17,8 @@ import numpy as np
 import torch
 from torch import nn
 
-from .calibration import apply_temperature, fit_temperature, save_temperature
-from .metrics import compute_metrics, macro_f1
+from calibration import apply_temperature, fit_temperature, save_temperature
+from metrics import compute_metrics, macro_f1
 
 CLASS_NAMES = ("positive", "negative")
 N_CLASSES = len(CLASS_NAMES)

@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 import torch
 
-from hotel_sentiment.calibration import apply_temperature
-from hotel_sentiment.feature_head import (
+from calibration import apply_temperature
+from feature_head import (
     LinearProbe,
     ProbeConfig,
     load_probe,
@@ -15,7 +15,7 @@ from hotel_sentiment.feature_head import (
     save_probe_run,
     train_probe,
 )
-from hotel_sentiment.metrics import macro_f1, predict_labels
+from metrics import macro_f1, predict_labels
 
 
 def separable_data(n: int, dim: int = 6, seed: int = 0, noise: float = 0.3):

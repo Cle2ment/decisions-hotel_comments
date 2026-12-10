@@ -22,7 +22,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 
-from .metrics import DEFAULT_N_BINS, DEFAULT_THRESHOLD, compute_metrics, predict_labels
+from metrics import DEFAULT_N_BINS, DEFAULT_THRESHOLD, compute_metrics, predict_labels
 
 DEFAULT_SEED = 42
 CHAR_NGRAM_RANGE = (1, 2)

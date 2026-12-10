@@ -22,7 +22,7 @@ import torch
 from laya.common import collate_items
 from laya.train import encode_item, encode_state, make_item, soft_ce_loss, to_internal
 
-from .calibration import (
+from calibration import (
     apply_temperature,
     expected_calibration_error,
     fit_option_average_temperature,
@@ -30,9 +30,9 @@ from .calibration import (
     option_average_probability,
     save_temperature,
 )
-from .metrics import expected_calibration_error as binary_expected_calibration_error
-from .metrics import predict_labels
-from .modeling import (
+from metrics import expected_calibration_error as binary_expected_calibration_error
+from metrics import predict_labels
+from modeling import (
     ANSWER_TO_LABEL,
     MAX_LEN,
     SENTIMENT_QUESTION,
@@ -43,7 +43,7 @@ from .modeling import (
     save_head,
     verify_encoder_frozen,
 )
-from .prompting import (
+from prompting import (
     QUESTION_CURRENT,
     QUESTION_CURRENT_REVERSED,
     build_question_items,

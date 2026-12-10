@@ -200,7 +200,7 @@ uv run python scripts/evaluate_sample.py --topic 1 \
   --out ../artifacts/sample/self_eval.json
 ```
 
-`--check-only` 校验输出列、行数、id 顺序、标签集合、概率范围、latency 与 meta 字段一致性，`data/sample_output.csv` 也必须通过；带 `--answer` 时输出 Accuracy、Macro-F1、两类召回率、15 箱 ECE 及 category/difficulty 分层 Accuracy（指标复用 `hotel_sentiment.metrics`）。`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
+`--check-only` 校验输出列、行数、id 顺序、标签集合、概率范围、latency 与 meta 字段一致性，`data/sample_output.csv` 也必须通过；带 `--answer` 时输出 Accuracy、Macro-F1、两类召回率、15 箱 ECE 及 category/difficulty 分层 Accuracy（指标复用 `metrics`）。`sample_answer.csv` 仅用于样例自测，不参与训练或调参。
 
 ## 6. 可选：检查报告用图的生成工程
 

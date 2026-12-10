@@ -26,7 +26,7 @@ SPLITS = ("train", "validation")
 
 def load_split_with_ids(csv_path: Path) -> tuple[list[str], list[str], list[int], int]:
     """读取划分 CSV，过滤空评论；返回 (ids, reviews, labels, 空评论数)。"""
-    from hotel_sentiment.predict import is_empty_review, read_prediction_input
+    from predict import is_empty_review, read_prediction_input
 
     df = read_prediction_input(csv_path, required=("id", "review", "label"))
     mask = [is_empty_review(r) for r in df["review"]]
@@ -63,15 +63,15 @@ def main() -> int:
     import pandas as pd
     import torch
 
-    from hotel_sentiment import features as feat
-    from hotel_sentiment.feature_head import (
+    import features as feat
+    from feature_head import (
         ProbeConfig,
         probe_prob_positive,
         save_probe_run,
         train_probe,
     )
-    from hotel_sentiment.metrics import predict_labels
-    from hotel_sentiment.modeling import (
+    from metrics import predict_labels
+    from modeling import (
         MAX_LEN,
         MODEL_ID,
         REVISION,

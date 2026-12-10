@@ -6,7 +6,7 @@
         [--split validation] [--out artifacts/analysis/pass1_validation]
 
 输出到 <out>/ 下：slice_metrics.json、slice_predictions.csv、failure_cases.csv。
-分片规则为透明字符串候选规则，非人工金标，详见 hotel_sentiment.analysis docstring。
+分片规则为透明字符串候选规则，非人工金标，详见 analysis docstring。
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ def main() -> int:
         )
         return 2
 
-    from hotel_sentiment.analysis import analyze_csv
+    from analysis import analyze_csv
 
     try:
         reports = analyze_csv(args.predictions, args.out)

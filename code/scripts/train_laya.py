@@ -84,8 +84,8 @@ def main() -> int:
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
 
-    from hotel_sentiment.modeling import download_checkpoint, load_agent, snapshot_dir
-    from hotel_sentiment.train import TrainConfig, load_split_csv, train_head
+    from modeling import download_checkpoint, load_agent, snapshot_dir
+    from train import TrainConfig, load_split_csv, train_head
 
     data_dir = Path(args.data_dir)
     train_csv, val_csv = data_dir / "train.csv", data_dir / "validation.csv"

@@ -7,7 +7,7 @@ import pytest
 import torch
 from laya.train import soft_ce_loss
 
-from hotel_sentiment.train import TrainConfig, weighted_soft_ce_loss
+from train import TrainConfig, weighted_soft_ce_loss
 
 
 def make_batch():

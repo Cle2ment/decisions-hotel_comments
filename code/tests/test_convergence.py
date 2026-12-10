@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from hotel_sentiment.train import TrainConfig, build_scheduler, should_early_stop
+from train import TrainConfig, build_scheduler, should_early_stop
 
 CONFIG_PATH = (
     Path(__file__).resolve().parents[1] / "configs" / "convergence_candidates.json"
