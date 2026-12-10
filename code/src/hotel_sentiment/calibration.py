@@ -205,14 +205,44 @@ def fit_isotonic(prob_positive, labels):
 
 
 def apply_isotonic(model, prob_positive) -> np.ndarray:
-    """用已拟合的 isotonic 校准器变换正类概率，返回 clip 到 [0,1] 的数组。"""
+    """用已拟合的 isotonic 校准器变换正类概率，返回 clip 到 [0,1] 的数组。
+
+    ``model`` 可以是单个 IsotonicRegression，也可以是模型列表/元组
+    （bagging）：列表时逐模型 predict 后取均值再 clip，降低单模型方差。
+    空列表或非法类型明确报错。
+    """
     p = np.asarray(prob_positive, dtype=np.float64).ravel()
     if p.size == 0:
         raise ValueError("prob_positive 为空")
     if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
         raise ValueError("prob_positive 必须位于 [0, 1]")
-    out = np.asarray(model.predict(p), dtype=np.float64)
+    if isinstance(model, (list, tuple)):
+        if len(model) == 0:
+            raise ValueError("isotonic 模型列表为空（bagging 至少需要 1 个模型）")
+        bad = [i for i, m in enumerate(model) if not hasattr(m, "predict")]
+        if bad:
+            raise TypeError(f"isotonic 模型列表第 {bad} 个元素没有 predict 方法")
+        preds = [np.asarray(m.predict(p), dtype=np.float64) for m in model]
+        out = np.mean(preds, axis=0)
+    else:
+        if not hasattr(model, "predict"):
+            raise TypeError(
+                f"isotonic 模型必须有 predict 方法，得到 {type(model).__name__}"
+            )
+        out = np.asarray(model.predict(p), dtype=np.float64)
     return np.clip(out, 0.0, 1.0)
+
+
+def _stratified_kfold(y: np.ndarray, n_splits: int, seed: int):
+    """分层 K 折切分（OOF 与 bagged 共用同一折划分与校验）。"""
+    from sklearn.model_selection import StratifiedKFold
+
+    if isinstance(n_splits, bool) or n_splits < 2:
+        raise ValueError(f"n_splits 必须 >= 2，得到 {n_splits!r}")
+    counts = np.bincount(y, minlength=2)
+    if int(counts.min()) < n_splits:
+        raise ValueError(f"每类样本数 {counts.tolist()} 不足以做分层 {n_splits} 折 OOF")
+    return StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
 
 
 def isotonic_oof_probs(
@@ -222,22 +252,34 @@ def isotonic_oof_probs(
 
     返回与输入等长的 OOF 校准概率；每类样本数必须 >= n_splits。
     """
-    from sklearn.model_selection import StratifiedKFold
-
     p, y = _validate_prob_labels(prob_positive, labels)
-    if isinstance(n_splits, bool) or n_splits < 2:
-        raise ValueError(f"n_splits 必须 >= 2，得到 {n_splits!r}")
-    counts = np.bincount(y, minlength=2)
-    if int(counts.min()) < n_splits:
-        raise ValueError(f"每类样本数 {counts.tolist()} 不足以做分层 {n_splits} 折 OOF")
     oof = np.full(p.shape, np.nan, dtype=np.float64)
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-    for train_idx, held_idx in skf.split(p.reshape(-1, 1), y):
+    for train_idx, held_idx in _stratified_kfold(y, n_splits, seed).split(
+        p.reshape(-1, 1), y
+    ):
         model = fit_isotonic(p[train_idx], y[train_idx])
         oof[held_idx] = apply_isotonic(model, p[held_idx])
     if np.isnan(oof).any():
         raise RuntimeError("OOF 校准存在未覆盖样本")
     return oof
+
+
+def fit_isotonic_bagged(
+    prob_positive, labels, n_splits: int = 5, seed: int = 42
+) -> list:
+    """按与 OOF 相同的分层折分别拟合 n_splits 个 isotonic 模型（bagging 降方差）。
+
+    每个模型用一折的留出补集（train split）拟合；预测时由
+    ``apply_isotonic`` 对列表逐模型 predict 取均值。只能在 validation 上
+    拟合，禁止接触 test。
+    """
+    p, y = _validate_prob_labels(prob_positive, labels)
+    models = []
+    for train_idx, _held_idx in _stratified_kfold(y, n_splits, seed).split(
+        p.reshape(-1, 1), y
+    ):
+        models.append(fit_isotonic(p[train_idx], y[train_idx]))
+    return models
 
 
 def save_isotonic(model, path: str | Path) -> Path:

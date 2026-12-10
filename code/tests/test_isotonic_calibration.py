@@ -14,6 +14,7 @@ import pytest
 from hotel_sentiment.calibration import (
     apply_isotonic,
     fit_isotonic,
+    fit_isotonic_bagged,
     isotonic_oof_probs,
     load_isotonic,
     save_isotonic,
@@ -91,6 +92,69 @@ def test_save_and_load_isotonic_roundtrip(tmp_path):
     np.testing.assert_allclose(
         apply_isotonic(loaded, grid), apply_isotonic(model, grid), rtol=1e-12
     )
+
+
+# ---------------------------------------------------------------- bagging
+
+
+def test_apply_isotonic_accepts_model_list_and_averages():
+    """列表/元组：逐模型 predict 取均值再 clip；单模型行为不变。"""
+    m1 = fit_isotonic([0.2, 0.4, 0.6, 0.8], [0, 0, 1, 1])
+    m2 = fit_isotonic([0.3, 0.5, 0.7, 0.9], [0, 0, 1, 1])
+    grid = np.linspace(0.0, 1.0, 11)
+    expected = np.clip(
+        (np.asarray(m1.predict(grid)) + np.asarray(m2.predict(grid))) / 2.0, 0.0, 1.0
+    )
+    np.testing.assert_allclose(apply_isotonic([m1, m2], grid), expected, rtol=1e-12)
+    np.testing.assert_allclose(apply_isotonic((m1, m2), grid), expected, rtol=1e-12)
+    # 单模型结果不变
+    np.testing.assert_allclose(
+        apply_isotonic(m1, grid), np.clip(m1.predict(grid), 0.0, 1.0), rtol=1e-12
+    )
+
+
+def test_apply_isotonic_rejects_empty_list_and_bad_types():
+    with pytest.raises(ValueError, match="列表为空"):
+        apply_isotonic([], [0.5])
+    with pytest.raises(TypeError, match="predict"):
+        apply_isotonic(123, [0.5])
+    with pytest.raises(TypeError, match="predict"):
+        apply_isotonic([fit_isotonic([0.2, 0.8], [0, 1]), "not-a-model"], [0.5])
+
+
+def test_fit_isotonic_bagged_matches_per_fold_models():
+    """bagged 模型与 OOF 同一分层折划分：逐个等于按相同折手动拟合的模型。"""
+    from sklearn.isotonic import IsotonicRegression
+    from sklearn.model_selection import StratifiedKFold
+
+    probs, labels = sample_data(n_per_class=8)
+    models = fit_isotonic_bagged(probs, labels, n_splits=4, seed=42)
+    assert len(models) == 4
+    assert all(isinstance(m, IsotonicRegression) for m in models)
+    # 独立参考：相同 StratifiedKFold 参数手动逐折拟合
+    skf = StratifiedKFold(n_splits=4, shuffle=True, random_state=42)
+    grid = np.linspace(0.0, 1.0, 11)
+    for ref_model, (train_idx, _held) in zip(
+        models, skf.split(probs.reshape(-1, 1), labels)
+    ):
+        ref = fit_isotonic(probs[train_idx], labels[train_idx])
+        np.testing.assert_allclose(
+            ref_model.predict(grid), ref.predict(grid), rtol=1e-12
+        )
+    # 列表预测 = 逐模型均值
+    manual = np.clip(np.mean([m.predict(grid) for m in models], axis=0), 0.0, 1.0)
+    np.testing.assert_allclose(apply_isotonic(models, grid), manual, rtol=1e-12)
+    # 同一种子确定性
+    again = fit_isotonic_bagged(probs, labels, n_splits=4, seed=42)
+    for a, b in zip(models, again):
+        np.testing.assert_allclose(a.predict(grid), b.predict(grid), rtol=1e-12)
+
+
+def test_fit_isotonic_bagged_rejects_insufficient_class_count():
+    probs = np.linspace(0.1, 0.9, 7)
+    labels = [1, 1, 1, 0, 0, 0, 0]  # 正类只有 3 条 < 5 折
+    with pytest.raises(ValueError, match="分层"):
+        fit_isotonic_bagged(probs, labels, n_splits=5)
 
 
 # ---------------------------------------------------------------- OOF
@@ -202,11 +266,48 @@ def test_fit_script_writes_model_metrics_and_config(tmp_path):
     assert config["method"] == "isotonic"
     assert config["folds"] == 4
     assert config["n_samples"] == 16
+    assert config["bagged"] is False  # 默认 full 单模型
     assert config["sklearn_params"] == {
         "out_of_bounds": "clip",
         "y_min": 0.0,
         "y_max": 1.0,
     }
+
+
+def test_fit_script_bagged_writes_fold_models_and_config(tmp_path):
+    pred_csv = write_predictions_csv(tmp_path)
+    out_dir = tmp_path / "out_bagged"
+    result = run_script(
+        "--predictions",
+        str(pred_csv),
+        "--out-dir",
+        str(out_dir),
+        "--folds",
+        "4",
+        "--bagged",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "FIT ISOTONIC OK" in result.stdout
+
+    folds_path = out_dir / "isotonic_folds.joblib"
+    assert folds_path.exists()
+    assert not (out_dir / "isotonic.joblib").exists()  # bagged 不产单模型文件
+    models = load_isotonic(folds_path)
+    assert isinstance(models, list) and len(models) == 4
+    grid = np.linspace(0.0, 1.0, 11)
+    out = apply_isotonic(models, grid)  # 列表直接可用于推理路径
+    assert np.all((0.0 <= out) & (out <= 1.0))
+
+    config = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert config["bagged"] is True
+    assert config["folds"] == 4
+    metrics = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["config"]["bagged"] is True
+    assert metrics["artifacts"]["model"].endswith("isotonic_folds.joblib")
+    # OOF 指标仍来自各折留出样本（与单模型模式同一 OOF 口径）
+    for section in ("oof_raw", "oof_calibrated"):
+        for key in ("accuracy", "macro_f1", "ece"):
+            assert key in metrics[section]
 
 
 def test_fit_script_rejects_test_path(tmp_path):
@@ -217,6 +318,12 @@ def test_fit_script_rejects_test_path(tmp_path):
     assert result.returncode == 2
     assert "test" in result.stderr
     assert not (tmp_path / "o").exists()  # 未产生任何产物
+    # bagged 模式同样拒绝
+    result_bagged = run_script(
+        "--predictions", str(pred_csv), "--out-dir", str(tmp_path / "o2"), "--bagged"
+    )
+    assert result_bagged.returncode == 2
+    assert not (tmp_path / "o2").exists()
 
 
 def test_fit_script_rejects_missing_file_and_columns(tmp_path):

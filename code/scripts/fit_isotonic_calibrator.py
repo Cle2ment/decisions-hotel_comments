@@ -6,12 +6,16 @@
         --out-dir artifacts/final/isotonic
 
 输入为 evaluate 写出的逐条预测 CSV（需含 ``label`` 与 ``prob_positive`` 列）。
-流程：分层 5 折 OOF 记录校准前/后 Accuracy / Macro-F1 / 两类召回率 / ECE，
-随后在全部 validation 上拟合最终校准器并保存：
+流程：分层 5 折 OOF 记录校准前/后 Accuracy / Macro-F1 / 两类召回率 / ECE。
+默认随后在全部 validation 上拟合单个最终校准器并保存：
 
 - ``<out-dir>/isotonic.joblib``：IsotonicRegression(out_of_bounds='clip', y_min=0, y_max=1)
 - ``<out-dir>/metrics.json``：OOF 校准前/后指标与配置
 - ``<out-dir>/config.json``：拟合配置（输入、折数、种子、拟合范围）
+
+``--bagged`` 时为降低单模型方差，按与 OOF 相同的分层折分别拟合 5 个模型，
+保存为 ``<out-dir>/isotonic_folds.joblib``（list，预测时逐模型取均值）；
+OOF 指标仍来自各折留出样本，不用全量数据的平均输出冒充 OOF。
 
 禁止在 test 预测上运行：输入文件名（主名）含 "test" 直接拒绝。
 """
@@ -36,6 +40,12 @@ def main() -> int:
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--bagged",
+        action="store_true",
+        help="按与 OOF 相同的分层折拟合 folds 个模型取均值（降方差），"
+        "保存 isotonic_folds.joblib；默认 full 单模型行为不变",
+    )
     args = parser.parse_args()
 
     pred_path = Path(args.predictions)
@@ -53,6 +63,7 @@ def main() -> int:
 
     from hotel_sentiment.calibration import (
         fit_isotonic,
+        fit_isotonic_bagged,
         isotonic_oof_probs,
         save_isotonic,
     )
@@ -66,14 +77,23 @@ def main() -> int:
     labels = df["label"].astype(int).tolist()
     probs = df["prob_positive"].astype(float).to_numpy()
 
+    # OOF 指标始终来自各折留出样本（与 bagged 无关，不用全量平均冒充 OOF）
     oof = isotonic_oof_probs(probs, labels, n_splits=args.folds, seed=args.seed)
     raw_metrics = compute_metrics(labels, probs)
     oof_metrics = compute_metrics(labels, oof)
 
-    model = fit_isotonic(probs, labels)  # 最终在全部 validation 上拟合
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    model_path = save_isotonic(model, out_dir / "isotonic.joblib")
+    if args.bagged:
+        model = fit_isotonic_bagged(probs, labels, n_splits=args.folds, seed=args.seed)
+        model_path = save_isotonic(model, out_dir / "isotonic_folds.joblib")
+        fit_scope = (
+            "stratified_fold_models（bagging：每折 train split 一个模型，预测取均值）"
+        )
+    else:
+        model = fit_isotonic(probs, labels)  # 最终在全部 validation 上拟合
+        model_path = save_isotonic(model, out_dir / "isotonic.joblib")
+        fit_scope = "full_validation（OOF 仅用于评估；最终模型用全部 validation 拟合）"
 
     config = {
         "method": "isotonic",
@@ -82,7 +102,8 @@ def main() -> int:
         "n_samples": len(df),
         "folds": args.folds,
         "seed": args.seed,
-        "fit_scope": "full_validation（OOF 仅用于评估；最终模型用全部 validation 拟合）",
+        "bagged": bool(args.bagged),
+        "fit_scope": fit_scope,
     }
     with open(out_dir / "config.json", "w", encoding="utf-8") as f:
         json.dump(config, f, ensure_ascii=False, indent=2)
