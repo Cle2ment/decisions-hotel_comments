@@ -82,6 +82,25 @@ uv run python scripts/train_laya.py \
 - `temperature.json`：按双顺序概率平均口径在验证集拟合的联合温度；
 - `summary.json`：最佳 epoch、验证 Macro-F1 和 ECE。
 
+再为最终低置信度回退写入融合配置（第 3 步已训练并保存基线）：
+
+```bash
+uv run python - <<'PY'
+import json
+from pathlib import Path
+p = Path('../artifacts/runs/manual/config.json')
+c = json.loads(p.read_text(encoding='utf-8'))
+c['fusion'] = {
+    'method': 'confidence_fallback',
+    'laya_weight': 0.9,
+    'baseline_weight': 0.1,
+    'baseline_model': 'artifacts/manual_baseline/baseline_tfidf_logreg.joblib',
+    'confidence_threshold': 0.9,
+}
+p.write_text(json.dumps(c, ensure_ascii=False, indent=2), encoding='utf-8')
+PY
+```
+
 再运行统一评测：
 
 ```bash
@@ -107,7 +126,7 @@ uv run python scripts/analyze_errors.py \
 
 应生成 `slice_metrics.json`、`slice_predictions.csv` 和 `failure_cases.csv`。这些分片是规则候选，失败原因仍需人工复核，不能把字符串命中当作人工标注结论。
 
-最终冻结参考值：J_rotation6 双顺序平均的 validation Macro-F1 约 0.8987、ECE 约 0.0208；test Macro-F1 约 0.8741、ECE 约 0.0191。最终 test 低于优化基线的 Macro-F1，但 ECE 明显更低；双顺序推理耗时包含两次前向。
+最终冻结参考值：Laya + confidence fallback 的 validation Macro-F1 约 0.9089、ECE 约 0.0277；test Macro-F1 约 0.8988、ECE 约 0.0305。最终 test 高于优化基线的 Macro-F1，ECE 仍更低；合并前向使耗时明显下降。
 
 ### 候选矩阵的暂停与恢复
 
