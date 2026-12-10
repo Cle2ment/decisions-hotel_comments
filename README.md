@@ -15,6 +15,7 @@
 
 - `code/`：可复现的数据处理、训练、校准、评测和预测代码。
 - `artifacts/`：本地数据划分、模型、日志、预测和图表，不纳入 Git。
+- `data/`：10 条样例输入、参考答案、输出模板和元数据；正式评测输入为同格式 120 条。
 - `plan/`：本地实施计划，不纳入 Git。
 - `vendor/`：数据来源子模块。
 
@@ -65,11 +66,11 @@ uv run --locked ruff check .
 uv run --locked ty check src tests
 ```
 
-完整的手动复验步骤见 [MANUAL_TESTING.md](MANUAL_TESTING.md)。
+完整的训练与复验步骤见 [MANUAL_TESTING.md](MANUAL_TESTING.md)，正式 PK 演练见 [PK_RUNBOOK.md](PK_RUNBOOK.md)。本机 120 条压力演练的 batch=1 平均耗时为 17.10～17.42 ms，格式与重复预测检查均通过。
 
 ## 最终冻结结果
 
-最终模型为 `J_rotation6 + confidence_fallback + direction-preserving isotonic`：训练时随机轮换选项顺序，推理时合并为一次 batch=2 前向并平均两种顺序的概率。当 Laya 置信度低于 0.9 时，由已冻结的 TF-IDF Logistic 决策头提供预测；其余样本使用 Laya。决策阈值保持默认 0.5，双顺序联合校准温度为 1.071359。最后只校准预测类别的置信度并强制不低于 0.5，因此预测标签不会被校准改变。所有选择只使用 validation；test 在冻结后运行一次。BF16 与 TF32 均未采用。
+最终模型为 `J_rotation6 + confidence_fallback + direction-preserving isotonic`：训练时随机轮换选项顺序，推理时合并为一次 batch=2 前向并平均两种顺序的概率。当 Laya 置信度低于 0.9 时，由已冻结的 TF-IDF Logistic 决策头提供预测；其余样本使用 Laya。决策阈值保持默认 0.5，双顺序联合校准温度为 1.071359。最后只校准预测类别的置信度并强制不低于 0.5，因此预测标签不会被校准改变。模型选择与校准器拟合仅使用 train/validation；内部 test 用于最终评估，正式 PK 前不再以 test 调参。BF16 与 TF32 均未采用。
 
 `artifacts/final/laya/` 来自 `artifacts/runs/deep_optimization/fusion_candidate/`。原 E_extended 和未融合 J 分别保存在 `artifacts/final/laya_previous/` 与 `artifacts/final/laya_j/`。其他 seed 的结果仍有波动，最终按 validation Macro-F1 选择，未采用不稳定的阈值微调。
 

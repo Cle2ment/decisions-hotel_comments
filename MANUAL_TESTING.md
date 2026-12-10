@@ -1,6 +1,6 @@
 # 手动测试说明
 
-本说明用于验证代码、训练、评测和离线预测，不涉及报告或 PPT。命令默认在 **Windows Git Bash** 中执行。
+本说明用于验证代码、训练、评测和离线预测，不涉及报告或 PPT。正式 PK 演练见 [PK_RUNBOOK.md](PK_RUNBOOK.md)。命令默认在 **Windows Git Bash** 中执行。
 
 ## 1. 准备一次环境
 
@@ -82,7 +82,7 @@ uv run python scripts/train_laya.py \
 - `temperature.json`：按双顺序概率平均口径在验证集拟合的联合温度；
 - `summary.json`：最佳 epoch、验证 Macro-F1 和 ECE。
 
-再为最终低置信度回退写入融合配置（第 3 步已训练并保存基线）：
+先写入低置信度回退配置（第 3 步已训练并保存基线）：
 
 ```bash
 uv run python - <<'PY'
@@ -97,6 +97,36 @@ c['fusion'] = {
     'baseline_model': 'artifacts/manual_baseline/baseline_tfidf_logreg.joblib',
     'confidence_threshold': 0.9,
 }
+p.write_text(json.dumps(c, ensure_ascii=False, indent=2), encoding='utf-8')
+PY
+```
+
+生成验证集概率，并用保标签方式拟合校准器：
+
+```bash
+uv run python scripts/evaluate_laya.py \
+  --run-dir ../artifacts/runs/manual \
+  --out ../artifacts/runs/manual/evaluation \
+  --splits validation --device cuda
+
+uv run python scripts/fit_direction_calibrator.py \
+  --predictions ../artifacts/runs/manual/evaluation/validation_predictions.csv \
+  --out-dir ../artifacts/runs/manual/direction_calibration
+```
+
+把校准器接入配置：
+
+```bash
+uv run python - <<'PY'
+import json
+from pathlib import Path
+p = Path('../artifacts/runs/manual/config.json')
+c = json.loads(p.read_text(encoding='utf-8'))
+c['fusion'].update({
+    'calibration_method': 'direction_isotonic',
+    'calibration_scope': 'all',
+    'calibration_model': 'artifacts/runs/manual/direction_calibration/direction_isotonic.joblib',
+})
 p.write_text(json.dumps(c, ensure_ascii=False, indent=2), encoding='utf-8')
 PY
 ```
@@ -219,5 +249,5 @@ uv run python scripts/generate_figures.py \
 - **CUDA 显示 False**：不要改批大小或换模型；先确认 `uv sync --locked` 成功，且 PyTorch 为 `2.11.0+cu128`。
 - **离线时提示快照不存在**：先联网运行一次 `smoke_model.py`，确认下载完整后再离线预测。
 - **显存不足**：关闭其他占显存的程序，保持 `--micro-batch 1`；不要偏离课程输入配置。
-- **空评论、纯空白或 CSV 空字段**：程序不调用模型，按“无文本证据”返回双类概率 0.5；依既定阈值输出 `pred_label=1, confidence=0.500000, latency_ms=0`。非空评论仍走原模型。
+- **空评论、纯空白或 CSV 空字段**：不调用 Laya，进入基线回退和保标签校准；当前最终配置下不再保证置信度恒为 0.5，以程序实际输出为准。
 - **手动训练结果略有波动**：以验证集选优和完整日志为准，不用测试集反复调参；正式复验使用已保存的决策头和温度。
