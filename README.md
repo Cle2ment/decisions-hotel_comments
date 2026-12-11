@@ -66,7 +66,7 @@ uv run --locked ruff check .
 uv run --locked ty check src tests
 ```
 
-完整的训练与复验步骤见 [docs/MANUAL_TESTING.md](docs/MANUAL_TESTING.md)，正式 PK 演练见 [docs/PK_RUNBOOK.md](docs/PK_RUNBOOK.md)。本机 120 条压力演练的 batch=1 平均耗时为 17.10～17.42 ms，格式与重复预测检查均通过。优化尝试与负结果汇总见 [docs/OPTIMIZATION_REVIEW.md](docs/OPTIMIZATION_REVIEW.md)。
+完整的训练与复验步骤见 [docs/MANUAL_TESTING.md](docs/MANUAL_TESTING.md)，正式 PK 演练见 [docs/PK_RUNBOOK.md](docs/PK_RUNBOOK.md)。本机 120 条压力演练的 batch=1 平均耗时为 17.10～17.42 ms，格式与重复预测检查均通过。优化尝试与负结果汇总见 [docs/OPTIMIZATION_REVIEW.md](docs/OPTIMIZATION_REVIEW.md)。本地可视化分析与 PK 工作台的使用方式见 [docs/VISUALIZATION.md](docs/VISUALIZATION.md)。
 
 ## 最终冻结结果
 
