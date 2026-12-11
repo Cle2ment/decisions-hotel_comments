@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import logging
 import math
 import os
 import re
@@ -1136,6 +1137,189 @@ def test_reconcile_stale_runs(tmp_path):
     assert ui_server.reconcile_stale_runs(tmp_path / "missing") == []
 
 
+# --- GET /api/runs 运行历史列表（纯函数 + 路由回归） --------------------------------
+
+
+def _write_history_run(tmp_path: Path, run_id: str, **overrides) -> Path:
+    """直接写入一个 run_state.json（可控 created_at 等字段，便于排序断言）。"""
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    state = {
+        "schema": ui_server.RUN_STATE_SCHEMA,
+        "run_id": run_id,
+        "mode": "sample",
+        "filename": "a.csv",
+        "status": "success",
+        "created_at": "2026-12-11T10:00:00.000+08:00",
+        "server_pid": os.getpid(),
+        "n_rows": 2,
+        "input_sha256": "0" * 64,
+        "input_bytes": 40,
+        "summary": None,
+        "error": None,
+        "started_at": None,
+        "finished_at": None,
+    }
+    state.update(overrides)
+    ui_server.write_run_state(run_dir, state)
+    return run_dir
+
+
+def test_list_runs_sorted_desc_and_fields(tmp_path):
+    """按创建时间倒序；created_at 缺失回退 started_at，全缺排最后；缺状态目录跳过。"""
+    _write_history_run(
+        tmp_path,
+        "run-old",
+        filename="old.csv",
+        mode="formal",
+        status="failed",
+    )  # 默认 created_at = 10:00:00
+    _write_history_run(tmp_path, "run-mid", created_at="2026-12-11T11:00:00.000+08:00")
+    _write_history_run(tmp_path, "run-new", created_at="2026-12-11T12:00:00.000+08:00")
+    _write_history_run(
+        tmp_path,
+        "run-nocreate",
+        created_at=None,
+        started_at="2026-12-11T13:00:00.000+08:00",
+    )
+    _write_history_run(tmp_path, "run-notime", created_at=None, started_at=None)
+    (tmp_path / "run-nostate").mkdir()  # 缺 run_state.json：跳过
+    result = ui_server.list_runs(tmp_path)
+    assert set(result) == {"items"}
+    assert [it["run_id"] for it in result["items"]] == [
+        "run-nocreate",
+        "run-new",
+        "run-mid",
+        "run-old",
+        "run-notime",
+    ]
+    first = result["items"][0]
+    assert set(first) == {
+        "run_id",
+        "mode",
+        "filename",
+        "status",
+        "created_at",
+        "timing",
+        "summary",
+    }
+    # created_at 回退 started_at
+    assert first["created_at"] == "2026-12-11T13:00:00.000+08:00"
+    last = result["items"][-1]
+    assert last["created_at"] is None  # 两个时间戳都缺失 → None，排最后
+    old = next(it for it in result["items"] if it["run_id"] == "run-old")
+    assert old["filename"] == "old.csv"
+    assert old["mode"] == "formal" and old["status"] == "failed"
+    # 当前版本 run_state 无顶层 timing / summary 为 None：实际字段原样透传
+    assert old["timing"] is None and old["summary"] is None
+    json.dumps(result, ensure_ascii=False)  # 可 JSON 序列化（前端直接消费）
+
+
+def test_list_runs_limit_default_and_cap(tmp_path):
+    """默认 20 条；显式 limit 截断；超过 100 截断到 100；非法 limit 报 ValueError。"""
+    for i in range(110):
+        minute, second = divmod(i, 60)
+        _write_history_run(
+            tmp_path,
+            f"run-{i:03d}",
+            created_at=f"2026-12-11T10:{minute:02d}:{second:02d}.000+08:00",
+        )
+    result = ui_server.list_runs(tmp_path)
+    assert len(result["items"]) == ui_server.RUNS_LIST_DEFAULT_LIMIT == 20
+    assert result["items"][0]["run_id"] == "run-109"
+    assert result["items"][-1]["run_id"] == "run-090"
+    assert [it["run_id"] for it in ui_server.list_runs(tmp_path, limit=3)["items"]] == [
+        "run-109",
+        "run-108",
+        "run-107",
+    ]
+    capped = ui_server.list_runs(tmp_path, limit=500)["items"]
+    assert len(capped) == ui_server.RUNS_LIST_MAX_LIMIT == 100
+    assert capped[0]["run_id"] == "run-109" and capped[-1]["run_id"] == "run-010"
+    for bad in (0, -1, "3", 1.5, True):
+        with pytest.raises(ValueError, match="limit"):
+            ui_server.list_runs(tmp_path, limit=bad)
+
+
+def test_list_runs_missing_root_or_states(tmp_path):
+    """目录缺失 / 空目录 / runs_root 是文件 → 空列表；缺状态的子目录跳过。"""
+    assert ui_server.list_runs(tmp_path / "no-such-dir") == {"items": []}
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert ui_server.list_runs(empty) == {"items": []}
+    a_file = tmp_path / "not-a-dir"
+    a_file.write_text("x", encoding="utf-8")
+    assert ui_server.list_runs(a_file) == {"items": []}
+    root = tmp_path / "runs"
+    root.mkdir()
+    _write_history_run(root, "run-ok")
+    (root / "run-empty-dir").mkdir()
+    result = ui_server.list_runs(root)
+    assert [it["run_id"] for it in result["items"]] == ["run-ok"]
+
+
+def test_list_runs_skips_corrupted_records_with_log(tmp_path, caplog):
+    """损坏记录（非法 JSON / 非 JSON 对象）跳过并记 warning，不影响其余记录。"""
+    _write_history_run(tmp_path, "run-good-1")
+    bad_json = tmp_path / "run-bad-json"
+    bad_json.mkdir()
+    (bad_json / "run_state.json").write_text("{oops not json", encoding="utf-8")
+    bad_shape = tmp_path / "run-bad-shape"
+    bad_shape.mkdir()
+    (bad_shape / "run_state.json").write_text('["not", "a", "dict"]', encoding="utf-8")
+    _write_history_run(
+        tmp_path, "run-good-2", created_at="2026-12-11T09:00:00.000+08:00"
+    )
+    with caplog.at_level(logging.WARNING):
+        result = ui_server.list_runs(tmp_path)
+    assert [it["run_id"] for it in result["items"]] == ["run-good-1", "run-good-2"]
+    assert "run-bad-json" in caplog.text
+    assert "run-bad-shape" in caplog.text
+    assert "跳过损坏的运行记录" in caplog.text
+
+
+def test_list_runs_passthrough_real_worker_fields(tmp_path):
+    """真实 worker 字段透传：summary.worker（timing / model_reused）与顶层 timing 原样保留。
+
+    worker_info 用与 apply_worker_result 相同的 _worker_info_from_response
+    从真实 inference_service 响应形状提取；list_runs 不得裁剪或改写任何字段。
+    """
+    worker_csv, worker_meta, _csv_bytes = _real_shape_worker_files(tmp_path)
+    response = _real_shape_response(worker_csv, worker_meta, tmp_path / "worker_run")
+    summary = {
+        "n_rows": 2,
+        "header": ["id", "pred_label", "confidence", "latency_ms"],
+        "has_meta": True,
+        "source": "paths",
+        "worker": ui_server._worker_info_from_response(response),
+    }
+    timing = {"wall_sec": 0.9}
+    run_dir = _write_history_run(
+        tmp_path,
+        "run-real",
+        summary=summary,
+        timing=timing,
+        started_at="2026-12-11T10:00:00.000+08:00",
+        finished_at="2026-12-11T10:00:05.000+08:00",
+    )
+    item = ui_server.list_runs(tmp_path)["items"][0]
+    assert item["summary"] == summary  # 整个 summary（含 worker）原样透传
+    assert item["summary"]["worker"]["timing"]["total_wall_sec"] == 0.3
+    assert item["summary"]["worker"]["timing"]["inference_sec"] == 0.2
+    # 前端比较耗时与 model_reused 的关键字段不被裁剪
+    assert item["summary"]["worker"]["summary"]["model_reused"] is True
+    assert (
+        item["summary"]["worker"]["summary"]["meta_content"]["avg_inference_ms"] == 16.0
+    )
+    assert item["summary"]["worker"]["paths"]["csv"] == str(worker_csv)
+    assert item["timing"] == timing  # 顶层 timing 存在时原样透传
+    # 只读：调用前后 run_state.json 字节不变
+    state_path = run_dir / "run_state.json"
+    before = state_path.read_bytes()
+    ui_server.list_runs(tmp_path)
+    assert state_path.read_bytes() == before
+
+
 def test_all_row_numeric_fields_json_safe():
     """增强行与 build_* 返回值必须是可 JSON 序列化的纯数据（前端直接消费）。"""
     for r in synthetic_rows():
@@ -1220,3 +1404,56 @@ def test_post_runs_invalid_json_returns_readable_400(monkeypatch, tmp_path):
     assert resp.status_code == 400
     body = resp.json()
     assert "error" in body and "JSON" in body["error"]
+
+
+@requires_fastapi
+def test_get_runs_list_route_sorted_limit_and_missing_root(monkeypatch, tmp_path):
+    """GET /api/runs 路由：倒序列表、limit 参数、非法 limit 400、缺失目录 200 空列表。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(ui_server, "_RUNS_ROOT", tmp_path / "ui_runs")
+    runs_root = tmp_path / "ui_runs"
+    for i, ts in enumerate(
+        [
+            "2026-12-11T10:00:00.000+08:00",
+            "2026-12-11T11:00:00.000+08:00",
+            "2026-12-11T12:00:00.000+08:00",
+        ]
+    ):
+        run_dir = runs_root / f"run-{i}"
+        run_dir.mkdir(parents=True)
+        ui_server.write_run_state(
+            run_dir,
+            {
+                "run_id": f"run-{i}",
+                "mode": "sample",
+                "filename": "a.csv",
+                "status": "success",
+                "created_at": ts,
+                "summary": None,
+            },
+        )
+    client = TestClient(ui_server.create_app())
+    resp = client.get("/api/runs")
+    assert resp.status_code == 200
+    items = resp.json()["items"]
+    assert [it["run_id"] for it in items] == ["run-2", "run-1", "run-0"]
+    assert set(items[0]) == {
+        "run_id",
+        "mode",
+        "filename",
+        "status",
+        "created_at",
+        "timing",
+        "summary",
+    }
+    resp = client.get("/api/runs?limit=2")
+    assert [it["run_id"] for it in resp.json()["items"]] == ["run-2", "run-1"]
+    resp = client.get("/api/runs?limit=0")
+    assert resp.status_code == 400
+    assert "limit" in resp.json()["error"]
+    # 目录缺失 → 200 空列表（而非 404/500），前端运行历史视图可直接渲染
+    monkeypatch.setattr(ui_server, "_RUNS_ROOT", tmp_path / "missing")
+    resp = client.get("/api/runs")
+    assert resp.status_code == 200
+    assert resp.json() == {"items": []}

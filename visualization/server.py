@@ -6,6 +6,9 @@
 - 分析数据全部来自 ``ui_data``（最终 artifacts，禁止手填）；服务层只做路由、
   参数校验与错误转译，非法参数 → 400、产物缺失 → 500、运行不存在 → 404，
   统一返回 ``{"error": "<可读中文信息>"}``。
+- 运行历史 ``GET /api/runs``：只读扫描 ``artifacts/ui_runs/*/run_state.json``
+  返回摘要列表（按创建时间倒序；``limit`` 默认 20、最大 100；目录或状态缺失
+  返回空列表，单个损坏记录跳过并记日志，不让接口失败，不改写任何运行产物）。
 - 预测运行代理到常驻推理服务 ``http://127.0.0.1:8766/predict``（单任务锁）；
   每次运行写入 ``artifacts/ui_runs/<run_id>/``：``input.csv`` 副本（含 SHA-256）、
   worker 产物（``output.csv`` / ``output.csv.meta.json``）、``run_state.json``
@@ -41,6 +44,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -96,6 +100,12 @@ WORKER_TIMEOUT_S = 900.0
 MAX_CONTENT_BYTES = 5 * 1024 * 1024
 ALLOWED_MODES = ("sample", "formal")
 RUN_STATE_SCHEMA = "hotel-ui/run-state/v1"
+#: 运行历史列表（GET /api/runs）默认与最大返回条数。
+RUNS_LIST_DEFAULT_LIMIT = 20
+RUNS_LIST_MAX_LIMIT = 100
+
+#: 只读扫描遇到损坏运行记录等问题的告警日志（记录但不中断列表接口）。
+logger = logging.getLogger(__name__)
 
 #: 下载类型 → (产物文件名, MIME)。
 DOWNLOAD_SPEC: dict[str, tuple[str, str]] = {
@@ -566,6 +576,94 @@ def resolve_download(run_dir: str | Path, kind: str) -> tuple[Path, str, str]:
     return path, f"{Path(run_dir).name}_{name}", media
 
 
+# --- 运行历史列表（GET /api/runs，只读） --------------------------------------------
+
+
+def _run_history_item(state: dict, run_dir: Path) -> dict:
+    """单条运行历史摘要（前端运行历史视图）。
+
+    字段全部取自 ``run_state.json`` 实际内容，不加工：``filename`` 取
+    ``state.filename``；``created_at`` 优先 ``state.created_at``，缺失时回退
+    ``state.started_at``；``timing``/``summary`` 原样透传（尤其保留完整
+    ``summary.worker`` 结构——前端比较耗时走 ``summary.worker.timing``、
+    模型复用走 ``summary.worker.summary.model_reused``）。run_state 顶层
+    ``timing`` 字段当前版本不写入，存在时原样返回。
+    """
+    return {
+        "run_id": state.get("run_id") or run_dir.name,
+        "mode": state.get("mode"),
+        "filename": state.get("filename"),
+        "status": state.get("status"),
+        "created_at": state.get("created_at") or state.get("started_at"),
+        "timing": state.get("timing"),
+        "summary": state.get("summary"),
+    }
+
+
+def _run_history_sort_key(item: dict) -> tuple[str, str]:
+    """运行历史倒序排序键：``created_at`` 缺失或非字符串的记录排最后。
+
+    ``created_at`` 由 ``_now_iso()`` 生成（本机同格式 ISO 时间戳，毫秒 +
+    同一时区偏移），字符串倒序即时间倒序；并列时再按 ``run_id`` 排序
+    （run_id 本身含创建时间戳，同样保持时间序）。
+    """
+    created = item.get("created_at")
+    return (
+        created if isinstance(created, str) else "",
+        str(item.get("run_id") or ""),
+    )
+
+
+def list_runs(runs_root: str | Path, limit: int | None = None) -> dict:
+    """组装 ``GET /api/runs`` 运行历史列表：``{"items": [...]}``。
+
+    只读扫描 ``runs_root`` 下每个子目录的 ``run_state.json`` 并按创建时间
+    倒序返回；不加载模型、不改写任何运行产物。容错规则：
+
+    - ``runs_root`` 缺失或不是目录 → ``{"items": []}``；
+    - 子目录缺少 ``run_state.json`` → 跳过该目录；
+    - 单个损坏记录（JSON 解析失败 / 非 JSON 对象 / 不可读）→ 跳过并记录
+      warning 日志，不影响其余记录；
+    - ``limit`` 默认 ``RUNS_LIST_DEFAULT_LIMIT``（20），超过
+      ``RUNS_LIST_MAX_LIMIT``（100）时截断到 100，非正整数抛 ``ValueError``
+      （路由层转 400）。
+    """
+    if limit is None:
+        limit = RUNS_LIST_DEFAULT_LIMIT
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError(
+            f"limit 必须是正整数（默认 {RUNS_LIST_DEFAULT_LIMIT}，"
+            f"最大 {RUNS_LIST_MAX_LIMIT}），得到 {limit!r}"
+        )
+    limit = min(limit, RUNS_LIST_MAX_LIMIT)
+    root = Path(runs_root)
+    if not root.is_dir():
+        return {"items": []}
+    try:
+        run_dirs = [p for p in root.iterdir() if p.is_dir()]
+    except OSError as exc:
+        logger.warning("扫描运行目录失败，返回空列表：%s（%r）", root, exc)
+        return {"items": []}
+    items: list[dict] = []
+    for run_dir in run_dirs:
+        state_path = run_dir / "run_state.json"
+        if not state_path.is_file():
+            continue  # 目录缺少状态文件：跳过（未损坏，不记告警）
+        try:
+            state = read_run_state(run_dir)
+        except (ValueError, OSError) as exc:
+            logger.warning("跳过损坏的运行记录 %s：%r", run_dir, exc)
+            continue
+        if not isinstance(state, dict):
+            logger.warning(
+                "跳过损坏的运行记录 %s：run_state.json 不是 JSON 对象", run_dir
+            )
+            continue
+        items.append(_run_history_item(state, run_dir))
+    items.sort(key=_run_history_sort_key, reverse=True)
+    return {"items": items[:limit]}
+
+
 def _run_and_release(run_dir: Path) -> None:
     """后台线程入口：执行运行并释放单任务锁。"""
     try:
@@ -720,6 +818,17 @@ def create_app():
             },
             status_code=202,
         )
+
+    @app.get("/api/runs")
+    def api_runs_list(limit: int | None = None):
+        """运行历史列表：只读扫描 run_state.json，按创建时间倒序。
+
+        ``limit`` 可选（默认 20、最大 100）；非法值 400；目录缺失 200 空列表。
+        """
+        try:
+            return list_runs(_RUNS_ROOT, limit=limit)
+        except ValueError as exc:
+            return err(400, str(exc))
 
     @app.get("/api/runs/{run_id}")
     def api_run_status(run_id: str):
