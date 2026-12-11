@@ -33,7 +33,7 @@ uv run python scripts/evaluate_laya.py --run-dir ../artifacts/final/laya --out .
 uv run python scripts/generate_figures.py --run-dir ../artifacts/final/laya --baseline-dir ../artifacts/final/baseline --output-dir ../artifacts/final/figures --split test
 ```
 
-上述 `final/` 命令用于记录冻结证据，重复执行会覆盖同名产物；日常复验请按 `MANUAL_TESTING.md` 使用独立输出目录。
+上述 `final/` 命令用于记录冻结证据，重复执行会覆盖同名产物；日常复验请按 `docs/MANUAL_TESTING.md` 使用独立输出目录。
 
 模型首次由 `smoke_model.py` 或 `train_laya.py` 从指定 Hugging Face revision 下载，之后评测与预测默认离线。离线预测按课题一提交格式输出（固定 4 列 `id,pred_label,confidence,latency_ms`，同目录写 `<output>.meta.json`）：
 
@@ -66,7 +66,7 @@ uv run --locked ruff check .
 uv run --locked ty check src tests
 ```
 
-完整的训练与复验步骤见 [MANUAL_TESTING.md](MANUAL_TESTING.md)，正式 PK 演练见 [PK_RUNBOOK.md](PK_RUNBOOK.md)。本机 120 条压力演练的 batch=1 平均耗时为 17.10～17.42 ms，格式与重复预测检查均通过。
+完整的训练与复验步骤见 [docs/MANUAL_TESTING.md](docs/MANUAL_TESTING.md)，正式 PK 演练见 [docs/PK_RUNBOOK.md](docs/PK_RUNBOOK.md)。本机 120 条压力演练的 batch=1 平均耗时为 17.10～17.42 ms，格式与重复预测检查均通过。优化尝试与负结果汇总见 [docs/OPTIMIZATION_REVIEW.md](docs/OPTIMIZATION_REVIEW.md)。
 
 ## 最终冻结结果
 
