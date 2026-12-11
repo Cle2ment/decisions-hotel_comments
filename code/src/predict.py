@@ -138,7 +138,7 @@ def read_prediction_input(
     ``keep_default_na=False``：字面 "NA"/"NULL"/"None"/"nan"/"N/A" 等仍是
     普通评论文本（非空，送模型）；只有真正的空字段才是 ""，走回退。
     """
-    df = pd.read_csv(path, keep_default_na=False, encoding=encoding)
+    df = pd.read_csv(path, keep_default_na=False, encoding=encoding, dtype={"id": str})
     missing = set(required) - set(df.columns)
     if missing:
         raise ValueError(f"{path} 缺少列 {sorted(missing)}，实际: {list(df.columns)}")

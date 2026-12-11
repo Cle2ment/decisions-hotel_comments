@@ -59,6 +59,14 @@ def test_duplicate_id_rejected(tmp_path):
         read_prediction_input(write_csv(tmp_path, df))
 
 
+def test_leading_zero_id_is_preserved_as_text(tmp_path):
+    p = tmp_path / "leading_zero.csv"
+    p.write_text("id,review\n001,好\n", encoding="utf-8")
+    out = read_prediction_input(p)
+    assert out["id"].tolist() == ["001"]
+    assert isinstance(out["id"].iloc[0], str)
+
+
 def test_missing_column_rejected(tmp_path):
     df = pd.DataFrame({"id": ["x"], "text": ["好"]})
     with pytest.raises(ValueError, match="缺少列"):
