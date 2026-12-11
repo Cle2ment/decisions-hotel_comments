@@ -28,6 +28,9 @@ pred_label 取数据标签约定：1=正向，0=负向；confidence 为温度校
 其他可选能力（默认全部关闭，行为与既有口径逐位一致）：
 - 预热：``warmup_agent`` 用固定的非测试短评论按当前推理模式前向一次，
   预热时间计入 meta 的 model_load_sec，不计入任何逐样本 latency；
+- 预加载复用：``predict_csv`` 可选传入已加载的
+  agent/run_config/temperature/load_seconds（常驻推理服务复用同一模型，
+  不实现第二套推理）；不传时仍走 ``load_run`` 冷启动，默认行为逐位不变；
 - 混合决策头：run config 的 ``fusion`` 字段（见 ``fusion`` 模块）把 Laya
   概率与 TF-IDF 基线概率加权融合（可选融合后温度校准），fusion 存在时
   逐样本耗时包含 Laya 前向与 baseline 概率计算；
@@ -516,6 +519,11 @@ def predict_csv(
     warmup: bool = True,
     tf32: bool = False,
     repo_root: str | Path | None = None,
+    *,
+    preloaded_agent: Agent | None = None,
+    preloaded_run_config: dict | None = None,
+    preloaded_temperature: float | None = None,
+    preloaded_load_seconds: float | None = None,
 ) -> dict:
     """完整离线预测流程：写提交格式 CSV + ``<output>.meta.json``，返回运行摘要。
 
@@ -529,6 +537,15 @@ def predict_csv(
     warmup=True（默认）时模型加载后先按当前推理模式预热一次，预热与
     baseline 加载时间一并计入 meta 的 model_load_sec；tf32=True 或 run
     config ``allow_tf32=true`` 时启用 TF32（默认 FP32 highest 不变）。
+
+    预加载复用（常驻推理服务专用，全部为 keyword-only 可选参数）：
+    ``preloaded_agent`` 非空时跳过 ``load_run``，直接使用传入的
+    agent/run_config/temperature（后两者必须同时提供），模型不重新加载；
+    ``preloaded_load_seconds`` 为服务启动时的模型加载耗时（缺省 0.0，计入
+    meta 的 model_load_sec）。此时调用方应传 ``warmup=False``（预热已在
+    服务启动时完成），返回摘要额外带 ``model_reused=True``。仅提供部分预加载
+    参数（如只有 run_config 而无 agent）会被静默忽略，故直接报错。四个参数
+    全部缺省时与既有冷启动行为逐位一致（摘要不新增任何键）。
     """
     from submission_io import build_meta, write_meta, write_submission
 
@@ -537,7 +554,34 @@ def predict_csv(
     if batch_size not in (1, 2):
         raise ValueError(f"batch_size 只允许 1 或 2，得到 {batch_size}")
 
-    agent, run_config, temperature, load_seconds = load_run(model_dir, run_dir, device)
+    if preloaded_agent is not None:
+        if preloaded_run_config is None or preloaded_temperature is None:
+            raise ValueError(
+                "预加载复用必须同时提供 preloaded_agent/preloaded_run_config/"
+                f"preloaded_temperature，得到 run_config={preloaded_run_config!r}, "
+                f"temperature={preloaded_temperature!r}"
+            )
+        agent = preloaded_agent
+        run_config = preloaded_run_config
+        temperature = preloaded_temperature
+        load_seconds = (
+            0.0 if preloaded_load_seconds is None else float(preloaded_load_seconds)
+        )
+        model_reused = True
+    else:
+        if (
+            preloaded_run_config is not None
+            or preloaded_temperature is not None
+            or preloaded_load_seconds is not None
+        ):
+            raise ValueError(
+                "预加载参数必须从 preloaded_agent 开始配套提供；只给 "
+                "run_config/temperature/load_seconds 会被静默忽略，故直接报错"
+            )
+        agent, run_config, temperature, load_seconds = load_run(
+            model_dir, run_dir, device
+        )
+        model_reused = False
     option_order, decision_threshold = resolve_inference_options(run_config)
     if tf32 or resolve_allow_tf32(run_config):
         enable_tf32()
@@ -602,7 +646,7 @@ def predict_csv(
             "fusion：耗时包含 Laya 前向、baseline 概率计算与可选校准；"
             "空行回退按同一权重融合并校准（latency=0）；"
         ) + latency_scope
-    return {
+    summary: dict = {
         "rows": len(out),
         "output": str(out_path),
         "meta": str(meta_path),
@@ -617,3 +661,7 @@ def predict_csv(
         "allow_tf32": tf32 or resolve_allow_tf32(run_config),
         "latency_scope": latency_scope,
     }
+    if model_reused:
+        # 仅预加载复用时新增；冷启动摘要保持既有键逐位不变
+        summary["model_reused"] = True
+    return summary
