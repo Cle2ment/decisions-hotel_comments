@@ -15,6 +15,7 @@
 - `code/scripts/predict_remote.py`：CLI 客户端，与 UI 调用同一推理服务。
 - `code/scripts/predict.py`：现有单次冷启动入口，保留用于对照。
 - 预测核心允许传入预加载 agent；默认 CLI 行为必须逐位不变。
+- 前端使用 TypeScript 源码与 esbuild 提前构建，FastAPI 只托管生成的静态 JavaScript；构建与类型检查均在开发/PK 前完成，正式运行不执行 npm、不联网。
 - 浏览器用 FileReader 读取 CSV，JSON 上传；每次运行写入 `artifacts/ui_runs/<run_id>/`，保存输入副本及 SHA-256，不覆盖原文件。
 
 ## 计时
@@ -36,6 +37,7 @@
 
 ## 验收
 
+- 前端 TypeScript 严格类型检查与 esbuild 构建通过；构建产物已生成并纳入封版，正式 PK 不再执行构建。
 - UI 与 CLI 同一输入各运行 3 次，`id/pred_label/confidence` 逐行一致，输出四列和 meta 结构一致。
 - 三次 median `avg_inference_ms` 差异不超过 10%，并报告 P95，不据此调整模型。
 - 输出目录自动创建；错误输入有明确失败信息；下载文件与 worker 原始产物一致。
