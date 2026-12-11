@@ -1153,3 +1153,70 @@ def test_datetime_parse_roundtrip_of_run_timestamps(tmp_path):
     stored = ui_server.read_run_state(state["run_dir"])
     parsed = datetime.fromisoformat(stored["created_at"])
     assert parsed.tzinfo is not None
+
+
+# --- POST /api/runs 路由回归（需 fastapi/httpx，缺失即 skip） -----------------------
+
+
+def _packages_available(*names: str) -> bool:
+    return all(importlib.util.find_spec(name) is not None for name in names)
+
+
+requires_fastapi = pytest.mark.skipif(
+    not _packages_available("fastapi", "httpx"),
+    reason="未安装 fastapi/httpx：TestClient 回归测试在装好依赖的验收环境运行",
+)
+
+
+@requires_fastapi
+def test_post_runs_accepts_json_body_202_not_422(monkeypatch, tmp_path):
+    """回归：request 注解必须解析为 HTTP Request。
+
+    曾因 ``Request`` 在 create_app 局部作用域导入、注解字符串无法在模块
+    ``__globals__`` 解析，FastAPI 把 request 当必填 query 参数 → 422
+    ``{"loc": ["query", "request"]}``。修复后合法 JSON 上传应返回 202。
+    """
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(ui_server, "_RUNS_ROOT", tmp_path / "ui_runs")
+
+    def refused(payload, url=ui_server.WORKER_URL, timeout=ui_server.WORKER_TIMEOUT_S):
+        # 确定性失败：不接受真实网络调用（避免触碰可能在运行的推理服务/GPU）
+        raise ui_server.WorkerCallError(
+            ui_server.worker_error_message(ConnectionRefusedError())
+        )
+
+    monkeypatch.setattr(ui_server, "call_worker", refused)
+    client = TestClient(ui_server.create_app())
+    resp = client.post(
+        "/api/runs",
+        json={"filename": "a.csv", "content": SAMPLE_CSV, "mode": "sample"},
+    )
+    body = resp.json()
+    assert resp.status_code != 422, body  # 复现点：bug 时 422 missing query "request"
+    assert resp.status_code == 202, body
+    assert body["status"] == "pending"
+    assert body["status_url"] == f"/api/runs/{body['run_id']}"
+    assert body["n_rows"] == 2
+    assert (
+        body["input_sha256"] == hashlib.sha256(SAMPLE_CSV.encode("utf-8")).hexdigest()
+    )
+    # 运行目录确实建在（被 monkeypatch 的）runs 根下
+    assert (tmp_path / "ui_runs" / body["run_id"] / "input.csv").is_file()
+
+
+@requires_fastapi
+def test_post_runs_invalid_json_returns_readable_400(monkeypatch, tmp_path):
+    """同一路由的非法 JSON 请求体：400 + 可读错误（而非 422 query 缺参）。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(ui_server, "_RUNS_ROOT", tmp_path / "ui_runs")
+    client = TestClient(ui_server.create_app())
+    resp = client.post(
+        "/api/runs",
+        content=b"{not valid json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 400
+    body = resp.json()
+    assert "error" in body and "JSON" in body["error"]
