@@ -29,6 +29,7 @@
         </ul>
         <div class="statusbox__actions">
           <button type="button" class="btn btn--ghost btn--sm" id="reload-all">重新加载</button>
+          <button type="button" class="btn btn--ghost btn--sm" id="print-page">打印 / PDF</button>
           <span class="statusbox__time" id="loaded-at">尚未加载</span>
         </div>
       </aside>
@@ -132,6 +133,8 @@
         </div>
       </form>
 
+      <div class="linkbar" id="pred-linkbar" role="status" aria-live="polite" tabindex="-1" hidden></div>
+
       <div id="pred-state"></div>
 
       <div class="tablewrap" id="pred-tablewrap" tabindex="0" role="region" aria-label="预测明细表，可横向滚动" hidden>
@@ -166,14 +169,17 @@
     <section class="section" id="analysis" aria-labelledby="h-analysis">
       <header class="section__head">
         <h2 id="h-analysis">诊断图表</h2>
-        <p class="section__desc">混淆矩阵、可靠性图与风险—覆盖曲线均由后端分析结果直接绘制。图表只读，界面不提供任何阈值或调参控件。</p>
+        <p class="section__desc">混淆矩阵、可靠性图与风险—覆盖曲线由后端分析结果绘制；FN/FP 分布、语言机制分组与长度分箱由预测明细计算。图表只读，界面不提供任何阈值或调参控件；点击图表元素可把对应筛选应用到预测明细表，每张图可导出 2x PNG。</p>
       </header>
 
       <p class="busy-note" id="analysis-busy" hidden>运行进行中，图表暂停渲染；本次运行结束后自动显示。</p>
 
       <div class="chartgrid" id="chartgrid">
         <figure class="card chart-card" id="fig-confusion">
-          <h3 class="card__title">混淆矩阵</h3>
+          <div class="chart-card__head">
+            <h3 class="card__title">混淆矩阵</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="confusion-matrix" hidden>导出 PNG</button>
+          </div>
           <div class="chart" id="chart-confusion"></div>
           <figcaption class="chart-card__cap" id="cap-confusion"></figcaption>
           <details class="datatable">
@@ -183,7 +189,10 @@
         </figure>
 
         <figure class="card chart-card" id="fig-reliability">
-          <h3 class="card__title">可靠性图</h3>
+          <div class="chart-card__head">
+            <h3 class="card__title">可靠性图</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="reliability" hidden>导出 PNG</button>
+          </div>
           <div class="chart" id="chart-reliability"></div>
           <figcaption class="chart-card__cap" id="cap-reliability"></figcaption>
           <details class="datatable">
@@ -193,12 +202,54 @@
         </figure>
 
         <figure class="card chart-card" id="fig-risk">
-          <h3 class="card__title">风险—覆盖曲线</h3>
+          <div class="chart-card__head">
+            <h3 class="card__title">风险—覆盖曲线</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="risk-coverage" hidden>导出 PNG</button>
+          </div>
           <div class="chart" id="chart-risk"></div>
           <figcaption class="chart-card__cap" id="cap-risk"></figcaption>
           <details class="datatable">
             <summary>查看数据表</summary>
             <div id="table-risk"></div>
+          </details>
+        </figure>
+
+        <figure class="card chart-card" id="fig-errhist">
+          <div class="chart-card__head">
+            <h3 class="card__title">FN / FP 置信度分布</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="fn-fp-confidence" hidden>导出 PNG</button>
+          </div>
+          <div class="chart" id="chart-errhist"></div>
+          <figcaption class="chart-card__cap" id="cap-errhist"></figcaption>
+          <details class="datatable">
+            <summary>查看数据表</summary>
+            <div id="table-errhist"></div>
+          </details>
+        </figure>
+
+        <figure class="card chart-card" id="fig-mech">
+          <div class="chart-card__head">
+            <h3 class="card__title">语言机制分组错误</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="mechanism-groups" hidden>导出 PNG</button>
+          </div>
+          <div class="chart" id="chart-mech"></div>
+          <figcaption class="chart-card__cap" id="cap-mech"></figcaption>
+          <details class="datatable">
+            <summary>查看数据表</summary>
+            <div id="table-mech"></div>
+          </details>
+        </figure>
+
+        <figure class="card chart-card" id="fig-length">
+          <div class="chart-card__head">
+            <h3 class="card__title">评论长度分箱错误率</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="length-bins" hidden>导出 PNG</button>
+          </div>
+          <div class="chart" id="chart-length"></div>
+          <figcaption class="chart-card__cap" id="cap-length"></figcaption>
+          <details class="datatable">
+            <summary>查看数据表</summary>
+            <div id="table-length"></div>
           </details>
         </figure>
       </div>
@@ -274,6 +325,25 @@
           <div class="runresult" id="run-result"></div>
         </div>
       </div>
+
+      <div class="card runhistory" id="run-history-card">
+        <div class="runhistory__head">
+          <h3 class="card__title">运行历史与耗时对比</h3>
+          <div class="runhistory__actions">
+            <button type="button" class="btn btn--ghost btn--sm" id="run-history-refresh">刷新</button>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="run-history" hidden>导出 PNG</button>
+          </div>
+        </div>
+        <p class="card__hint">数据来自 <code>GET /api/runs</code>；后端未提供的字段显示为「—」，不做推算。运行结束后自动刷新。</p>
+        <div id="run-history-state"></div>
+        <div class="runhistory__grid" id="run-history-body" hidden>
+          <div id="run-history-table"></div>
+          <figure class="runhistory__chart">
+            <div class="chart" id="chart-runhistory"></div>
+            <figcaption class="chart-card__cap" id="cap-runhistory" hidden></figcaption>
+          </figure>
+        </div>
+      </div>
     </section>
 
     <!-- 06 数据与实验血缘 -->
@@ -304,6 +374,7 @@
           <li><code>GET /api/analysis</code>：<code>confusion_matrix</code>、<code>reliability</code>、<code>risk_coverage</code>、<code>slices</code>、<code>ood</code>，各自缺失时显示空状态。</li>
           <li><code>GET /api/provenance</code>：<code>model</code>、<code>data</code>、<code>config</code>、<code>decisions</code>；未识别的结构按原始字段展示。</li>
           <li><code>POST /api/runs</code>：请求体 <code>{filename, content, mode}</code>（<code>mode</code> 为 <code>sample</code> / <code>formal</code>），返回 <code>run_id</code>。</li>
+          <li><code>GET /api/runs</code>：<code>{items: [{run_id, mode, filename, status, created_at, timing, summary}]}</code>；字段缺失时运行历史显示「—」或空状态。</li>
           <li><code>GET /api/runs/{id}</code>：<code>status</code>、<code>timing</code>、<code>summary</code>、<code>error</code>、<code>artifacts</code>；下载 <code>?kind=csv|meta|input</code>。</li>
         </ul>
       </details>

@@ -999,6 +999,7 @@
     confidence: ["confidence", "conf", "score"],
     correct: ["correct", "is_correct", "matched"],
     latency: ["latency_ms", "latency", "inference_ms", "ms"],
+    reviewLength: ["review_length", "length", "char_length", "n_chars"],
     slice: ["slice", "language_slice"],
     negation: ["negation", "has_negation"],
     contrast: ["contrast", "has_contrast"],
@@ -1023,6 +1024,8 @@
     if (correct === null && label.code !== null && pred.code !== null) correct = label.code === pred.code;
     let latency = num(pick(r, ...ROW_ALIASES.latency));
     if (latency === null && isObj(r.latency)) latency = num(pick(r.latency, "mean_ms", "median_ms"));
+    let reviewLength = num(pick(r, ...ROW_ALIASES.reviewLength));
+    if (reviewLength === null && review) reviewLength = review.length;
     const consumed = /* @__PURE__ */ new Set();
     for (const key of Object.keys(ROW_ALIASES)) {
       for (const alias of ROW_ALIASES[key]) consumed.add(alias);
@@ -1038,6 +1041,7 @@
       probNeg: probNegRaw !== null ? probNegRaw : probPos === null ? null : 1 - probPos,
       correct,
       latency,
+      reviewLength,
       slice: str(pick(r, ...ROW_ALIASES.slice)),
       negation: toBool(pick(r, ...ROW_ALIASES.negation)),
       contrast: toBool(pick(r, ...ROW_ALIASES.contrast)),
@@ -1136,6 +1140,7 @@
   function applyFilters() {
     const f = state.predictions.filters;
     const q = f.q.trim().toLowerCase();
+    const linkTest = activeLink && activeLink.test ? activeLink.test : null;
     let rows = state.predictions.rows;
     if (q) {
       rows = rows.filter((r) => r.id.toLowerCase().indexOf(q) >= 0 || r.review.toLowerCase().indexOf(q) >= 0);
@@ -1146,6 +1151,7 @@
     else if (f.correct === "wrong") rows = rows.filter((r) => r.correct === false);
     else if (f.correct === "unknown") rows = rows.filter((r) => r.correct === null);
     if (f.slice !== "all") rows = rows.filter((r) => r.slice === f.slice);
+    if (linkTest) rows = rows.filter((r) => linkTest(r));
     const sorted = rows.slice();
     sorted.sort((a, b) => {
       let c = 0;
@@ -1192,6 +1198,98 @@
       tail: t.slice(idx + query.length, end) + (end < t.length ? "\u2026" : "")
     };
   }
+  var activeLink = null;
+  var linkListener = null;
+  function setLinkListener(fn) {
+    linkListener = fn;
+  }
+  function getActiveLinkKey() {
+    return activeLink ? activeLink.key : null;
+  }
+  function notifyLink() {
+    if (linkListener) linkListener();
+  }
+  function setControlValue(sel, value) {
+    const el = $(sel);
+    if (!el) return;
+    if (el instanceof HTMLSelectElement && !Array.prototype.some.call(el.options, (o) => o.value === value)) return;
+    el.value = value;
+  }
+  function syncControls() {
+    const f = state.predictions.filters;
+    setControlValue("#f-q", f.q);
+    setControlValue("#f-label", f.label);
+    setControlValue("#f-pred", f.pred);
+    setControlValue("#f-correct", f.correct);
+    setControlValue("#f-slice", f.slice);
+    setControlValue("#f-sort", f.sort);
+  }
+  function renderLinkBar() {
+    const bar = $("#pred-linkbar");
+    if (!bar) return;
+    clear(bar);
+    if (!activeLink) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    bar.appendChild(h("span", { class: "linkbar__tag", text: "\u56FE\u8868\u7B5B\u9009" }));
+    bar.appendChild(h("span", { class: "linkbar__text", text: activeLink.source + " \xB7 " + activeLink.label }));
+    bar.appendChild(h("button", {
+      class: "btn btn--ghost btn--sm",
+      type: "button",
+      id: "pred-link-clear",
+      text: "\u6E05\u9664\u56FE\u8868\u7B5B\u9009",
+      onClick: () => {
+        clearChartLink();
+      }
+    }));
+  }
+  function scrollToTable() {
+    const section = document.getElementById("predictions");
+    if (section) {
+      const reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+      section.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+    }
+    const bar = $("#pred-linkbar");
+    if (bar && !bar.hidden) {
+      try {
+        bar.focus({ preventScroll: true });
+      } catch {
+      }
+    }
+  }
+  function applyChartLink(link) {
+    if (activeLink && activeLink.key === link.key) {
+      clearChartLink();
+      return;
+    }
+    const f = state.predictions.filters;
+    f.q = "";
+    f.label = "all";
+    f.pred = "all";
+    f.correct = "all";
+    f.slice = "all";
+    f.sort = "conf_desc";
+    if (link.filters) {
+      const extra = link.filters;
+      if (extra.q !== void 0) f.q = extra.q;
+      if (extra.label !== void 0) f.label = extra.label;
+      if (extra.pred !== void 0) f.pred = extra.pred;
+      if (extra.correct !== void 0) f.correct = extra.correct;
+      if (extra.slice !== void 0) f.slice = extra.slice;
+      if (extra.sort !== void 0) f.sort = extra.sort;
+    }
+    activeLink = link;
+    syncControls();
+    state.predictions.page = 1;
+    renderPredictions();
+    notifyLink();
+    scrollToTable();
+  }
+  function clearChartLink() {
+    resetFilters();
+  }
   function labelChip(label) {
     if (label.code === 0) return h("span", { class: "chip chip--neg", text: "\u8D1F\u5411" });
     if (label.code === 1) return h("span", { class: "chip chip--pos", text: "\u6B63\u5411" });
@@ -1211,8 +1309,11 @@
     if (busyGuard(stateBox)) {
       wrap.hidden = true;
       pager.hidden = true;
+      const bar = $("#pred-linkbar");
+      if (bar) bar.hidden = true;
       return;
     }
+    renderLinkBar();
     if (p.error) {
       wrap.hidden = true;
       pager.hidden = true;
@@ -1329,7 +1430,10 @@
     $("#f-slice").value = "all";
     $("#f-sort").value = "conf_desc";
     state.predictions.page = 1;
+    const hadLink = activeLink !== null;
+    activeLink = null;
     renderPredictions();
+    if (hadLink) notifyLink();
   }
   function openDetail(rowIndex) {
     const view = state.predictions.view;
@@ -1400,6 +1504,7 @@
     appendKv(dl, "\u7F6E\u4FE1\u5EA6", row.conf === null ? null : fmt4(row.conf), "is-num");
     appendKv(dl, "\u6B63\u7C7B\u6982\u7387", row.probPos === null ? null : fmt4(row.probPos), "is-num");
     appendKv(dl, "\u5EF6\u8FDF", row.latency === null ? null : fmtMs(row.latency) + " ms", "is-num");
+    appendKv(dl, "\u8BC4\u8BBA\u957F\u5EA6", row.reviewLength === null ? null : fmtInt(row.reviewLength) + " \u5B57\u7B26", "is-num");
     appendKv(dl, "\u8BED\u8A00\u5207\u7247", row.slice ? SLICE_NAMES[row.slice] || row.slice : null);
     appendKv(dl, "\u5426\u5B9A\u6807\u8BB0", row.negation === null ? null : row.negation ? "\u547D\u4E2D" : "\u672A\u547D\u4E2D");
     appendKv(dl, "\u8F6C\u6298\u6807\u8BB0", row.contrast === null ? null : row.contrast ? "\u547D\u4E2D" : "\u672A\u547D\u4E2D");
@@ -1428,6 +1533,162 @@
     if (row.correct === false) {
       body.appendChild(h("p", { class: "hint", text: "\u8BE5\u6761\u4E3A\u9884\u6D4B\u9519\u8BEF\u6837\u672C\u3002\u9519\u8BEF\u539F\u56E0\u6807\u8BB0\u7531\u540E\u7AEF\u89C4\u5219\u7ED9\u51FA\uFF0C\u4EC5\u4F9B\u4EBA\u5DE5\u590D\u6838\u3002" }));
     }
+  }
+
+  // src/export.ts
+  var EXPORT_PROPS = [
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-opacity",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "font-variant-numeric",
+    "letter-spacing",
+    "text-anchor",
+    "dominant-baseline",
+    "paint-order",
+    "opacity",
+    "visibility"
+  ];
+  var EXPORT_SCALE = 2;
+  var PAPER = "#ffffff";
+  function svgSize(svg) {
+    const vb = svg.viewBox && svg.viewBox.baseVal;
+    if (vb && vb.width > 0 && vb.height > 0) return { w: vb.width, h: vb.height };
+    const rect = svg.getBoundingClientRect();
+    return { w: Math.max(1, rect.width), h: Math.max(1, rect.height) };
+  }
+  function inlineStyles(source, clone) {
+    const from = [source].concat(Array.from(source.querySelectorAll("*")));
+    const to = [clone].concat(Array.from(clone.querySelectorAll("*")));
+    const len = Math.min(from.length, to.length);
+    for (let i = 0; i < len; i++) {
+      const src = from[i];
+      const dst = to[i];
+      const computed = window.getComputedStyle(src);
+      let css = "";
+      for (const prop of EXPORT_PROPS) {
+        const value = computed.getPropertyValue(prop);
+        if (value) css += prop + ":" + value + ";";
+      }
+      dst.setAttribute("style", css);
+    }
+  }
+  function serialize(svg, w, h2) {
+    const clone = svg.cloneNode(true);
+    inlineStyles(svg, clone);
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    clone.setAttribute("width", String(w * EXPORT_SCALE));
+    clone.setAttribute("height", String(h2 * EXPORT_SCALE));
+    if (!clone.getAttribute("viewBox")) clone.setAttribute("viewBox", "0 0 " + w + " " + h2);
+    clone.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    const bg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    bg.setAttribute("x", "0");
+    bg.setAttribute("y", "0");
+    bg.setAttribute("width", String(w));
+    bg.setAttribute("height", String(h2));
+    bg.setAttribute("fill", PAPER);
+    clone.insertBefore(bg, clone.firstChild);
+    const text = new XMLSerializer().serializeToString(clone);
+    return '<?xml version="1.0" encoding="UTF-8"?>' + text;
+  }
+  function loadImage(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("\u6D4F\u89C8\u5668\u65E0\u6CD5\u628A SVG \u6E32\u67D3\u4E3A\u56FE\u7247"));
+      img.src = url;
+    });
+  }
+  function canvasToBlob(canvas) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("\u6D4F\u89C8\u5668\u672A\u8FD4\u56DE PNG \u6570\u636E"));
+      }, "image/png");
+    });
+  }
+  function stamp() {
+    const d = /* @__PURE__ */ new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+  async function exportSvgPng(svg, slug) {
+    const size = svgSize(svg);
+    const markup = serialize(svg, size.w, size.h);
+    const svgUrl = URL.createObjectURL(new Blob([markup], { type: "image/svg+xml;charset=utf-8" }));
+    try {
+      const img = await loadImage(svgUrl);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(size.w * EXPORT_SCALE);
+      canvas.height = Math.round(size.h * EXPORT_SCALE);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("\u6D4F\u89C8\u5668\u4E0D\u652F\u6301 canvas 2D\uFF0C\u65E0\u6CD5\u5BFC\u51FA PNG");
+      ctx.fillStyle = PAPER;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const pngUrl = URL.createObjectURL(await canvasToBlob(canvas));
+      try {
+        const link = document.createElement("a");
+        link.href = pngUrl;
+        link.download = (slug || "chart") + "-" + stamp() + ".png";
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(pngUrl), 2e3);
+      }
+    } finally {
+      URL.revokeObjectURL(svgUrl);
+    }
+  }
+  function refreshExportButtons(root) {
+    $$(".chart-export", root).forEach((btn) => {
+      const host = btn.closest("figure") || btn.closest(".card");
+      const hasSvg = !!(host && host.querySelector(".chart svg"));
+      btn.hidden = !hasSvg;
+    });
+  }
+  function bindExportButtons() {
+    document.addEventListener("click", (e) => {
+      const target = e.target;
+      const btn = target.closest ? target.closest(".chart-export") : null;
+      if (!btn || btn.disabled) return;
+      const host = btn.closest("figure") || btn.closest(".card");
+      const svg = host ? host.querySelector(".chart svg") : null;
+      if (!svg) return;
+      const label = btn.textContent || "";
+      btn.disabled = true;
+      btn.textContent = "\u5BFC\u51FA\u4E2D\u2026";
+      exportSvgPng(svg, btn.dataset.slug || "chart").then(() => {
+        btn.textContent = "\u5DF2\u5BFC\u51FA";
+        window.setTimeout(() => {
+          btn.textContent = label;
+          btn.disabled = false;
+        }, 1200);
+      }).catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        btn.textContent = "\u5BFC\u51FA\u5931\u8D25";
+        btn.title = message;
+        window.setTimeout(() => {
+          btn.textContent = label;
+          btn.disabled = false;
+        }, 2400);
+      });
+    });
+  }
+  function bindPrintButton() {
+    const btn = $("#print-page");
+    if (btn) btn.addEventListener("click", () => window.print());
   }
 
   // src/charts.ts
@@ -1497,8 +1758,8 @@
           if (sum !== null && count) acc = sum / count;
         }
         const conf = num(pick(b, "confidence", "mean_confidence", "avg_confidence", "conf", "mean_conf"));
-        let lower = num(pick(b, "lower", "bin_lower", "start", "lo", "left"));
-        let upper = num(pick(b, "upper", "bin_upper", "end", "hi", "right"));
+        let lower = num(pick(b, "lower", "bin_lower", "bin_low", "start", "lo", "left"));
+        let upper = num(pick(b, "upper", "bin_upper", "bin_high", "end", "hi", "right"));
         const center = num(pick(b, "center", "bin_center", "midpoint"));
         if (lower === null && edges && edges.length > i) lower = num(edges[i]);
         if (upper === null && edges && edges.length > i + 1) upper = num(edges[i + 1]);
@@ -1545,6 +1806,37 @@
     if (!usable.length) return null;
     return { bins, nBins, inferred };
   }
+  function parseRiskPoint(p) {
+    if (!isObj(p)) return null;
+    const coverage = num(pick(p, "coverage", "cov", "x"));
+    let risk = num(pick(p, "risk", "error_rate", "error", "y"));
+    const threshold = num(pick(p, "threshold", "conf_threshold", "t"));
+    if (risk === null) {
+      const errors = num(pick(p, "errors", "n_errors"));
+      const n = num(pick(p, "n", "count", "n_samples"));
+      if (errors !== null && n) risk = errors / n;
+    }
+    if (coverage === null || risk === null) return null;
+    return {
+      coverage,
+      risk,
+      threshold,
+      kept: num(pick(p, "n_kept", "kept", "n_retained", "retained")),
+      rejected: num(pick(p, "n_rejected", "rejected", "n_abstained"))
+    };
+  }
+  function parseBaseline(raw) {
+    if (!isObj(raw)) return null;
+    const points = (firstArray(raw, ["points", "data", "items"]) || []).map(parseRiskPoint).filter((p) => p !== null);
+    let risk = num(pick(raw, "risk", "error_rate", "value", "y"));
+    if (risk === null && points.length) risk = points[0].risk;
+    if (risk === null && !points.length) return null;
+    return {
+      risk,
+      description: str(pick(raw, "description", "note", "text", "label")),
+      points
+    };
+  }
   function normalizeRiskCoverage(raw) {
     if (!raw) return null;
     const src = isObj(raw) ? raw : {};
@@ -1560,39 +1852,19 @@
       }));
     }
     if (!points || !points.length) return null;
-    const out = points.map((p) => {
-      if (!isObj(p)) return null;
-      const coverage = num(pick(p, "coverage", "cov", "x"));
-      let risk = num(pick(p, "risk", "error_rate", "error", "y"));
-      const threshold = num(pick(p, "threshold", "conf_threshold", "t"));
-      if (risk === null) {
-        const errors = num(pick(p, "errors", "n_errors"));
-        const n = num(pick(p, "n", "count", "n_samples"));
-        if (errors !== null && n) risk = errors / n;
-      }
-      if (coverage === null || risk === null) return null;
-      return { coverage, risk, threshold };
-    }).filter((p) => p !== null);
+    const out = points.map(parseRiskPoint).filter((p) => p !== null);
     if (!out.length) return null;
     out.sort((a, b) => a.coverage - b.coverage);
     const op = firstObj(src, ["operating_point", "current", "current_point"]);
-    let operating = null;
-    if (op) {
-      const coverage = num(pick(op, "coverage", "cov", "x"));
-      const risk = num(pick(op, "risk", "error_rate", "y"));
-      const threshold = num(pick(op, "threshold", "conf_threshold", "t"));
-      if (coverage !== null && risk !== null) operating = { coverage, risk, threshold };
-    }
-    if (!operating) {
-      for (let i = 0; i < out.length; i++) {
-        const thr = out[i].threshold;
-        if (thr !== null && Math.abs(thr - 0.5) < 1e-6) {
-          operating = out[i];
-          break;
-        }
-      }
-    }
-    return { points: out, operating };
+    const operating = op ? parseRiskPoint(op) : null;
+    return {
+      points: out,
+      operating,
+      operatingProvided: op !== null,
+      baseline: parseBaseline(pick(src, "random_baseline", "baseline", "random")),
+      overallErrorRate: num(pick(src, "overall_error_rate", "overall_risk", "error_rate")),
+      criterion: str(pick(src, "criterion", "method", "description"))
+    };
   }
   function normalizeSlices(raw) {
     if (!raw) return [];
@@ -1638,7 +1910,7 @@
         ece: num(pick(value, "ece")),
         errors: num(pick(value, "n_errors", "errors", "error_count"))
       },
-      notes: toStrings(pick(value, "notes", "note", "comment", "comments", "disclaimer", "conclusion", "summary")),
+      notes: toStrings(pick(value, "notes", "note", "comment", "comments", "disclaimer", "conclusion", "summary", "definition")),
       reference: firstObj(value, ["internal_test_reference", "internal_reference", "reference"]),
       rows: firstArray(value, ["rows", "items", "predictions", "samples", "cases"]) || [],
       source: str(pick(value, "source", "origin", "path", "csv", "dataset_path"))
@@ -1666,6 +1938,60 @@
     }
     return entries.map((e) => normalizeOodEntry(e.key, e.value)).filter((e) => e !== null);
   }
+  function normalizeExternalDiagnostic(raw) {
+    if (!isObj(raw)) return null;
+    return {
+      exists: toBool(pick(raw, "exists")),
+      summary: isObj(raw.summary) ? raw.summary : null,
+      source: str(pick(raw, "source", "path", "origin")),
+      note: str(pick(raw, "note", "notes", "description"))
+    };
+  }
+  var EXTERNAL_GROUP_NAMES = {
+    by_side_group: "\u6309\u8BC4\u8BBA\u5206\u9762",
+    by_score_band: "\u6309\u8BC4\u5206\u5E26",
+    negative_by_upside_presence: "\u8D1F\u8BC4\u4E2D\u662F\u5426\u542B\u8912\u4E49\u6BB5"
+  };
+  var EXTERNAL_ITEM_NAMES = {
+    overall: "\u57DF\u5916\u8FC1\u79FB\u96C6 \xB7 \u603B\u4F53",
+    clear_label_subset: "\u660E\u786E\u6807\u7B7E\u5B50\u96C6",
+    both: "\u540C\u65F6\u542B\u8912/\u8D2C\u4E24\u6BB5",
+    downside_only: "\u53EA\u6709\u8D2C\u4E49\u6BB5",
+    upside_only: "\u53EA\u6709\u8912\u4E49\u6BB5",
+    True: "\u542B\u8912\u4E49\u6BB5",
+    False: "\u4E0D\u542B\u8912\u4E49\u6BB5"
+  };
+  function externalEntryName(groupKey, itemKey, value) {
+    const custom = isObj(value) ? str(pick(value, "name", "title", "label", "dataset")) : null;
+    if (custom) return custom;
+    const item = EXTERNAL_ITEM_NAMES[itemKey] || itemKey;
+    if (groupKey === "overall" || groupKey === "clear_label_subset") return item;
+    return (EXTERNAL_GROUP_NAMES[groupKey] || groupKey) + " \xB7 " + item;
+  }
+  function normalizeExternalSummary(summary) {
+    const entries = [];
+    const reference = firstObj(summary, ["internal_test_reference", "internal_reference", "reference"]);
+    const nestedGroups = ["by_side_group", "by_score_band", "negative_by_upside_presence"];
+    Object.keys(summary).forEach((groupKey) => {
+      if (groupKey === "internal_test_reference" || groupKey === "internal_reference" || groupKey === "reference") return;
+      const value = summary[groupKey];
+      if (nestedGroups.indexOf(groupKey) >= 0 && isObj(value)) {
+        Object.keys(value).forEach((itemKey) => {
+          const entry2 = normalizeOodEntry(groupKey + "." + itemKey, value[itemKey]);
+          if (!entry2) return;
+          entry2.name = externalEntryName(groupKey, itemKey, value[itemKey]);
+          entries.push(entry2);
+        });
+        return;
+      }
+      const entry = normalizeOodEntry(groupKey, value);
+      if (!entry) return;
+      entry.name = externalEntryName(groupKey, groupKey, value);
+      if (groupKey === "overall") entry.reference = reference;
+      entries.push(entry);
+    });
+    return entries;
+  }
   function parseAnalysis(raw) {
     const root = unwrap(raw);
     if (!isObj(root)) return null;
@@ -1676,7 +2002,8 @@
       riskCoverage: normalizeRiskCoverage(pick(root, "risk_coverage", "risk_coverage_curve", "riskCoverage", "rc_curve")),
       slices: normalizeSlices(pick(root, "slices", "slice_metrics", "language_slices")),
       slicesNote: str(pick(root, "rule_disclaimer", "slice_disclaimer", "slices_note", "slices_disclaimer")),
-      ood: normalizeOod(root)
+      ood: normalizeOod(root),
+      externalDiagnostic: normalizeExternalDiagnostic(pick(root, "external_diagnostic", "externalDiagnostic"))
     };
   }
   function setChartMeta(container, capEl, visible) {
@@ -1685,6 +2012,70 @@
     if (!figure) return;
     const details = figure.querySelector(".datatable");
     if (details) details.hidden = !visible;
+  }
+  function niceMax(v) {
+    if (!(v > 0)) return 0.1;
+    const exp = Math.pow(10, Math.floor(Math.log10(v)));
+    const f = v / exp;
+    const nice = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
+    return nice * exp;
+  }
+  function legend(items) {
+    const box = h("div", { class: "chart-legend" });
+    items.forEach((it) => {
+      box.appendChild(h(
+        "span",
+        { class: "chart-legend__item" },
+        h("span", { class: "chart-legend__swatch " + it.cls }),
+        h("span", { text: it.text })
+      ));
+    });
+    return box;
+  }
+  function makeHit(group, link, ariaLabel) {
+    const active = getActiveLinkKey() === link.key;
+    group.setAttribute("class", "chart-hit" + (active ? " is-active" : ""));
+    group.setAttribute("role", "button");
+    group.setAttribute("tabindex", "0");
+    group.setAttribute("aria-pressed", active ? "true" : "false");
+    group.setAttribute("aria-label", ariaLabel);
+    group.setAttribute("data-link-key", link.key);
+    const activate = () => applyChartLink(link);
+    group.addEventListener("click", activate);
+    group.addEventListener("keydown", (ev) => {
+      const ke = ev;
+      if (ke.key === "Enter" || ke.key === " ") {
+        ke.preventDefault();
+        activate();
+      }
+    });
+  }
+  function ensureTip(container) {
+    let tip = container.querySelector(".chart-tip");
+    if (!tip) {
+      tip = h("div", { class: "chart-tip", "aria-hidden": "true", hidden: true });
+      container.appendChild(tip);
+    }
+    return tip;
+  }
+  function showTip(tip, container, clientX, clientY, title, lines) {
+    clear(tip);
+    tip.appendChild(h("p", { class: "chart-tip__title", text: title }));
+    lines.forEach((line) => tip.appendChild(h("p", { text: line })));
+    tip.hidden = false;
+    const rect = container.getBoundingClientRect();
+    const tw = tip.offsetWidth;
+    const th = tip.offsetHeight;
+    let left = clientX - rect.left + 14;
+    if (left + tw > rect.width) left = clientX - rect.left - tw - 14;
+    if (left < 0) left = 0;
+    let top = clientY - rect.top - th - 12;
+    if (top < 0) top = clientY - rect.top + 18;
+    tip.style.left = Math.round(left) + "px";
+    tip.style.top = Math.round(top) + "px";
+  }
+  function hideTip(tip) {
+    tip.hidden = true;
   }
   function renderConfusion(container, capEl, tableEl, cm) {
     clear(container);
@@ -1701,6 +2092,7 @@
     const colTotals = [m[0][0] + m[1][0], m[0][1] + m[1][1]];
     const max = Math.max(1, m[0][0], m[0][1], m[1][0], m[1][1]);
     const classNames = ["\u8D1F\u5411 (0)", "\u6B63\u5411 (1)"];
+    const shortNames = ["\u8D1F\u5411", "\u6B63\u5411"];
     const W = 430;
     const left = 116;
     const top = 58;
@@ -1744,12 +2136,14 @@
         const x = left + c * (cell + gap);
         const y = top + r * (cell + gap);
         const group = s("g");
+        const shareText = rowTotals[r] ? (value / rowTotals[r] * 100).toFixed(1) + "%" : "\u2014";
         group.appendChild(s(
           "title",
           null,
-          "\u771F\u5B9E " + classNames[r] + " \u2192 \u9884\u6D4B " + classNames[c] + "\uFF1A" + value + " \u6761" + (rowTotals[r] ? "\uFF08\u5360\u8BE5\u884C " + (value / rowTotals[r] * 100).toFixed(1) + "%\uFF09" : "")
+          "\u771F\u5B9E " + classNames[r] + " \u2192 \u9884\u6D4B " + classNames[c] + "\uFF1A" + value + " \u6761" + (rowTotals[r] ? "\uFF08\u5360\u8BE5\u884C " + (value / rowTotals[r] * 100).toFixed(1) + "%\uFF09" : "") + "\u3002\u70B9\u51FB\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009\u3002"
         ));
         group.appendChild(s("rect", {
+          class: "svg-cell",
           x,
           y,
           width: cell,
@@ -1769,7 +2163,6 @@
           "text-anchor": "middle",
           fill: textColor
         }, String(value)));
-        const shareText = rowTotals[r] ? (value / rowTotals[r] * 100).toFixed(1) + "%" : "\u2014";
         group.appendChild(s("text", {
           class: "svg-small",
           x: x + cell / 2,
@@ -1777,6 +2170,18 @@
           "text-anchor": "middle",
           fill: subColor
         }, isDiag ? "\u6B63\u786E \xB7 " + shareText : "\u8BEF\u5224 \xB7 " + shareText));
+        const kindText = isDiag ? "\u6B63\u786E" : r === 1 ? "FN" : "FP";
+        makeHit(group, {
+          key: "cm:" + r + ":" + c,
+          source: "\u6DF7\u6DC6\u77E9\u9635",
+          label: "\u771F\u5B9E" + shortNames[r] + " \u2192 \u9884\u6D4B" + shortNames[c] + "\uFF08" + kindText + "\uFF09",
+          filters: {
+            label: String(r),
+            pred: String(c),
+            correct: isDiag ? "correct" : "wrong",
+            sort: isDiag ? "conf_desc" : "error_first"
+          }
+        }, "\u771F\u5B9E" + shortNames[r] + "\u3001\u9884\u6D4B" + shortNames[c] + "\uFF1A" + value + " \u6761\uFF0C\u70B9\u51FB\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009");
         svg.appendChild(group);
       }
     }
@@ -1786,7 +2191,7 @@
     svg.appendChild(s("rect", { x: left + 92, y: legendY - 9, width: 10, height: 10, rx: 2, fill: "#b3261e" }));
     svg.appendChild(s("text", { class: "svg-axis", x: left + 108, y: legendY }, "\u9884\u6D4B\u9519\u8BEF"));
     container.appendChild(svg);
-    capEl.textContent = "\u884C\u662F\u771F\u5B9E\u6807\u7B7E\uFF0C\u5217\u662F\u9884\u6D4B\u6807\u7B7E\uFF1B\u6BCF\u683C\u4E0B\u65B9\u4E3A\u5360\u8BE5\u884C\uFF08\u771F\u5B9E\u7C7B\u522B\uFF09\u7684\u6BD4\u4F8B\u3002" + (cm.ordered ? "\u7C7B\u522B\u987A\u5E8F\u6765\u81EA\u540E\u7AEF labels \u5B57\u6BB5\u3002" : "\u540E\u7AEF\u672A\u63D0\u4F9B\u7C7B\u522B\u987A\u5E8F\uFF0C\u6B64\u5904\u6309 \u8D1F\u5411 (0)\u3001\u6B63\u5411 (1) \u6392\u5217\u3002");
+    capEl.textContent = "\u884C\u662F\u771F\u5B9E\u6807\u7B7E\uFF0C\u5217\u662F\u9884\u6D4B\u6807\u7B7E\uFF1B\u6BCF\u683C\u4E0B\u65B9\u4E3A\u5360\u8BE5\u884C\uFF08\u771F\u5B9E\u7C7B\u522B\uFF09\u7684\u6BD4\u4F8B\u3002" + (cm.ordered ? "\u7C7B\u522B\u987A\u5E8F\u6765\u81EA\u540E\u7AEF labels \u5B57\u6BB5\u3002" : "\u540E\u7AEF\u672A\u63D0\u4F9B\u7C7B\u522B\u987A\u5E8F\uFF0C\u6B64\u5904\u6309 \u8D1F\u5411 (0)\u3001\u6B63\u5411 (1) \u6392\u5217\u3002") + "\u70B9\u51FB\u4EFB\u4E00\u5355\u5143\u683C\u53EF\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009\u5BF9\u5E94\u6837\u672C\uFF0C\u518D\u6B21\u70B9\u51FB\u53D6\u6D88\u3002";
     const table = h("table", { class: "minitable" });
     table.appendChild(h("thead", null, h(
       "tr",
@@ -1817,13 +2222,6 @@
     ));
     table.appendChild(tb);
     tableEl.appendChild(table);
-  }
-  function niceMax(v) {
-    if (!(v > 0)) return 0.1;
-    const exp = Math.pow(10, Math.floor(Math.log10(v)));
-    const f = v / exp;
-    const nice = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
-    return nice * exp;
   }
   function renderReliability(container, capEl, tableEl, rel) {
     clear(container);
@@ -1865,7 +2263,7 @@
     svg.appendChild(s(
       "desc",
       { id: "rel-desc" },
-      "\u5171 " + bins.length + " \u4E2A\u5206\u7BB1\uFF0C\u5176\u4E2D " + usableBins.length + " \u4E2A\u6709\u6837\u672C\uFF1B\u865A\u7EBF\u4E3A\u7406\u60F3\u6821\u51C6\u3002"
+      "\u5171 " + bins.length + " \u4E2A\u5206\u7BB1\uFF0C\u5176\u4E2D " + usableBins.length + " \u4E2A\u6709\u6837\u672C\uFF1B\u865A\u7EBF\u4E3A\u7406\u60F3\u6821\u51C6\uFF1B\u7EA2\u8272\u67F1\u4E3A\u8FC7\u5EA6\u81EA\u4FE1\uFF08\u51C6\u786E\u7387\u4F4E\u4E8E\u5E73\u5747\u7F6E\u4FE1\u5EA6\uFF09\uFF0C\u84DD\u8272\u67F1\u4E3A\u4E0D\u8DB3\u81EA\u4FE1\u3002"
     ));
     for (const tick of [0, 0.25, 0.5, 0.75, 1]) {
       svg.appendChild(s("line", { class: "svg-grid", x1: x0, x2: x1, y1: sy(tick), y2: sy(tick) }));
@@ -1885,26 +2283,42 @@
       "text-anchor": "start"
     }, "\u7406\u60F3\u6821\u51C6"));
     const maxCount = Math.max(1, ...bins.map((b) => b.count === null ? 0 : b.count));
+    let over = 0;
+    let under = 0;
     bins.forEach((b) => {
       if (b.lower === null || b.upper === null) return;
       const bx = Math.max(x0, sx(b.lower));
       const bw = Math.max(1, Math.min(x1, sx(b.upper)) - bx - 1);
       if (b.count !== 0 && b.acc !== null) {
         const by = sy(Math.max(0, Math.min(1, b.acc)));
+        const gap = b.conf === null ? null : b.acc - b.conf;
+        const tone = gap === null ? "" : gap < -1e-9 ? " svg-bar--over" : gap > 1e-9 ? " svg-bar--under" : " svg-bar--even";
+        if (gap !== null && gap < -1e-9) over += 1;
+        if (gap !== null && gap > 1e-9) under += 1;
         const rect = s("rect", {
-          class: "svg-bar",
+          class: "svg-bar" + tone,
           x: bx,
           y: by,
           width: bw,
           height: Math.max(0, yBot - by),
           rx: 2
         });
+        const toneText = gap === null ? "" : (gap < -1e-9 ? "\uFF0C\u8FC7\u5EA6\u81EA\u4FE1 " : gap > 1e-9 ? "\uFF0C\u4E0D\u8DB3\u81EA\u4FE1 " : "\uFF0C\u4E0E\u7F6E\u4FE1\u5EA6\u6301\u5E73 ") + (gap === null ? "" : Math.abs(gap).toFixed(3));
         rect.appendChild(s(
           "title",
           null,
-          "\u7F6E\u4FE1\u5EA6 " + b.lower.toFixed(3) + "\u2013" + b.upper.toFixed(3) + "\uFF1A\u51C6\u786E\u7387 " + (b.acc === null ? "\u2014" : b.acc.toFixed(3)) + "\uFF0C\u6837\u672C " + (b.count === null ? "\u2014" : b.count) + " \u6761"
+          "\u7F6E\u4FE1\u5EA6 " + b.lower.toFixed(3) + "\u2013" + b.upper.toFixed(3) + "\uFF1A\u51C6\u786E\u7387 " + (b.acc === null ? "\u2014" : b.acc.toFixed(3)) + "\uFF0C\u5E73\u5747\u7F6E\u4FE1\u5EA6 " + (b.conf === null ? "\u2014" : b.conf.toFixed(3)) + "\uFF0C\u6837\u672C " + (b.count === null ? "\u2014" : b.count) + " \u6761" + toneText
         ));
         svg.appendChild(rect);
+        if (gap !== null && Math.abs(gap) > 1e-9) {
+          svg.appendChild(s("line", {
+            class: "svg-gap",
+            x1: sx(b.conf),
+            x2: sx(b.conf),
+            y1: sy(Math.max(0, Math.min(1, b.conf))),
+            y2: by
+          }));
+        }
       }
       if (b.count !== null && b.count > 0) {
         const ch = b.count / maxCount * (stripBot - stripTop);
@@ -1930,7 +2344,11 @@
       transform: "rotate(-90 16 " + (yTop + yBot) / 2 + ")"
     }, "\u5B9E\u9645\u51C6\u786E\u7387"));
     container.appendChild(svg);
-    capEl.textContent = "\u67F1\u9AD8\u4E3A\u5404\u5206\u7BB1\u7684\u5B9E\u9645\u51C6\u786E\u7387\uFF0C\u865A\u7EBF\u4E3A\u7406\u60F3\u6821\u51C6\uFF1B\u4E0B\u65B9\u7070\u8272\u6761\u4E3A\u7BB1\u5185\u6837\u672C\u6570\u3002" + (rel.nBins ? "\u5206\u7BB1\u6570 " + rel.nBins + "\uFF08\u7B49\u5BBD\uFF09\u3002" : "") + (rel.inferred ? "\u540E\u7AEF\u672A\u63D0\u4F9B\u5206\u7BB1\u8FB9\u754C\uFF0C\u6A2A\u8F74\u4F4D\u7F6E\u6309\u7B49\u5BBD\u533A\u95F4\u63A8\u65AD\u3002" : "");
+    container.appendChild(legend([
+      { cls: "swatch--over", text: "\u8FC7\u5EA6\u81EA\u4FE1\uFF08\u51C6\u786E\u7387 < \u5E73\u5747\u7F6E\u4FE1\u5EA6\uFF09" + (over ? " " + over + " \u7BB1" : "") },
+      { cls: "swatch--under", text: "\u4E0D\u8DB3\u81EA\u4FE1\uFF08\u51C6\u786E\u7387 > \u5E73\u5747\u7F6E\u4FE1\u5EA6\uFF09" + (under ? " " + under + " \u7BB1" : "") }
+    ]));
+    capEl.textContent = "\u67F1\u9AD8\u4E3A\u5404\u5206\u7BB1\u7684\u5B9E\u9645\u51C6\u786E\u7387\uFF0C\u865A\u7EBF\u4E3A\u7406\u60F3\u6821\u51C6\uFF1B\u67F1\u8272\u8868\u793A\u51C6\u786E\u7387\u4E0E\u5E73\u5747\u7F6E\u4FE1\u5EA6\u7684\u9AD8\u4F4E\u5173\u7CFB\uFF0C\u7EC6\u7AD6\u7EBF\u8FDE\u63A5\u67F1\u9876\u4E0E\u7406\u60F3\u6821\u51C6\u7EBF\uFF08\u6821\u51C6\u5DEE\u8DDD\uFF09\u3002\u4E0B\u65B9\u7070\u8272\u6761\u4E3A\u7BB1\u5185\u6837\u672C\u6570\u3002" + (rel.nBins ? "\u5206\u7BB1\u6570 " + rel.nBins + "\uFF08\u7B49\u5BBD\uFF09\u3002" : "") + (rel.inferred ? "\u540E\u7AEF\u672A\u63D0\u4F9B\u5206\u7BB1\u8FB9\u754C\uFF0C\u6A2A\u8F74\u4F4D\u7F6E\u6309\u7B49\u5BBD\u533A\u95F4\u63A8\u65AD\u3002" : "");
     const table = h("table", { class: "minitable" });
     table.appendChild(h("thead", null, h(
       "tr",
@@ -1938,22 +2356,44 @@
       h("th", { scope: "col", text: "\u533A\u95F4" }),
       h("th", { scope: "col", text: "\u6837\u672C\u6570" }),
       h("th", { scope: "col", text: "\u51C6\u786E\u7387" }),
-      h("th", { scope: "col", text: "\u5E73\u5747\u7F6E\u4FE1\u5EA6" })
+      h("th", { scope: "col", text: "\u5E73\u5747\u7F6E\u4FE1\u5EA6" }),
+      h("th", { scope: "col", text: "\u51C6\u786E\u7387 \u2212 \u7F6E\u4FE1\u5EA6" })
     )));
     const tb = h("tbody");
     bins.forEach((b) => {
       const rangeText = b.lower !== null && b.upper !== null ? b.lower.toFixed(3) + "\u2013" + b.upper.toFixed(3) : "\u2014";
+      const gap = b.acc !== null && b.conf !== null ? b.acc - b.conf : null;
       tb.appendChild(h(
         "tr",
         null,
         h("th", { scope: "row", text: rangeText }),
         h("td", { text: b.count === null ? "\u2014" : fmtInt(b.count) }),
         h("td", { text: b.acc === null ? "\u2014" : fmt4(b.acc) }),
-        h("td", { text: b.conf === null ? "\u2014" : fmt4(b.conf) })
+        h("td", { text: b.conf === null ? "\u2014" : fmt4(b.conf) }),
+        h("td", { text: gap === null ? "\u2014" : (gap > 0 ? "+" : "") + gap.toFixed(4) })
       ));
     });
     table.appendChild(tb);
     tableEl.appendChild(table);
+  }
+  function nearestPointIndex(pts, coverage) {
+    let lo = 0;
+    let hi = pts.length - 1;
+    while (lo < hi) {
+      const mid = lo + hi >> 1;
+      if (pts[mid].coverage < coverage) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && Math.abs(pts[lo - 1].coverage - coverage) < Math.abs(pts[lo].coverage - coverage)) return lo - 1;
+    return lo;
+  }
+  function analysisTotal() {
+    const a = state.analysis;
+    if (a) {
+      const n = num(pick(a.raw, "n_samples", "n", "total", "count"));
+      if (n !== null) return n;
+    }
+    return state.overview ? state.overview.n : null;
   }
   function renderRiskCoverage(container, capEl, tableEl, rc) {
     clear(container);
@@ -1966,8 +2406,10 @@
     }
     setChartMeta(container, capEl, true);
     const pts = rc.points;
-    const maxRisk = Math.max.apply(null, pts.map((p) => p.risk));
+    const baselineRisk = rc.baseline && rc.baseline.risk !== null ? rc.baseline.risk : rc.overallErrorRate;
+    const maxRisk = Math.max.apply(null, pts.map((p) => p.risk).concat([baselineRisk === null ? 0 : baselineRisk]));
     const yMax = niceMax(maxRisk);
+    const nTotal = analysisTotal();
     const W = 460;
     const H = 336;
     const x0 = 56;
@@ -1981,7 +2423,7 @@
     svg.appendChild(s(
       "desc",
       { id: "rc-desc" },
-      "\u5171 " + pts.length + " \u4E2A\u70B9\uFF1B\u8986\u76D6\u7387\u4ECE " + pts[0].coverage.toFixed(2) + " \u5230 " + pts[pts.length - 1].coverage.toFixed(2) + "\uFF0C\u98CE\u9669\u6700\u9AD8 " + maxRisk.toFixed(4) + "\u3002"
+      "\u5171 " + pts.length + " \u4E2A\u70B9\uFF1B\u8986\u76D6\u7387\u4ECE " + pts[0].coverage.toFixed(2) + " \u5230 " + pts[pts.length - 1].coverage.toFixed(2) + "\uFF0C\u98CE\u9669\u6700\u9AD8 " + maxRisk.toFixed(4) + (baselineRisk === null ? "\uFF1B\u540E\u7AEF\u672A\u63D0\u4F9B\u968F\u673A\u62D2\u7B54\u57FA\u7EBF\u3002" : "\uFF1B\u865A\u7EBF\u4E3A\u968F\u673A\u62D2\u7B54\u57FA\u7EBF " + baselineRisk.toFixed(4) + "\u3002")
     ));
     const tickCount = 4;
     for (let i = 0; i <= tickCount; i++) {
@@ -1993,20 +2435,32 @@
       svg.appendChild(s("line", { class: "svg-axis-line", x1: sx(v), x2: sx(v), y1: yBot, y2: yBot + 5 }));
       svg.appendChild(s("text", { class: "svg-axis", x: sx(v), y: yBot + 19, "text-anchor": "middle" }, v.toFixed(2)));
     }
-    const path = pts.map((p, i) => (i === 0 ? "M" : "L") + sx(p.coverage).toFixed(2) + " " + sy(p.risk).toFixed(2)).join(" ");
-    svg.appendChild(s("path", { class: "svg-line", d: path }));
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const linePath = pts.map((p, i) => (i === 0 ? "M" : "L") + sx(p.coverage).toFixed(2) + " " + sy(p.risk).toFixed(2)).join(" ");
+    const areaPath = linePath + " L" + sx(last.coverage).toFixed(2) + " " + yBot + " L" + sx(first.coverage).toFixed(2) + " " + yBot + " Z";
+    svg.appendChild(s("path", { class: "svg-area", d: areaPath }));
+    if (baselineRisk !== null) {
+      svg.appendChild(s("line", { class: "svg-baseline", x1: x0, x2: x1, y1: sy(baselineRisk), y2: sy(baselineRisk) }));
+      svg.appendChild(s("text", {
+        class: "svg-axis svg-halo",
+        x: x0 + 6,
+        y: sy(baselineRisk) - 6,
+        "text-anchor": "start"
+      }, "\u968F\u673A\u62D2\u7B54\u57FA\u7EBF " + fmtPct(baselineRisk, 2)));
+    }
+    svg.appendChild(s("path", { class: "svg-line", d: linePath }));
     if (pts.length <= 60) {
       pts.forEach((p) => {
         const dot = s("circle", { class: "svg-dot", cx: sx(p.coverage), cy: sy(p.risk), r: 2.4 });
         dot.appendChild(s(
           "title",
           null,
-          "\u8986\u76D6\u7387 " + p.coverage.toFixed(3) + "\uFF0C\u98CE\u9669 " + p.risk.toFixed(4) + (p.threshold === null ? "" : "\uFF0C\u9608\u503C " + p.threshold)
+          "\u8986\u76D6\u7387 " + p.coverage.toFixed(3) + "\uFF0C\u98CE\u9669 " + p.risk.toFixed(4) + (p.kept === null ? "" : "\uFF0C\u4FDD\u7559 " + p.kept + " \u6761") + (p.threshold === null ? "" : "\uFF0C\u9608\u503C " + p.threshold)
         ));
         svg.appendChild(dot);
       });
     }
-    const last = pts[pts.length - 1];
     if (last.coverage >= 0.99) {
       svg.appendChild(s("text", {
         class: "svg-axis",
@@ -2034,14 +2488,55 @@
       "text-anchor": "middle",
       transform: "rotate(-90 16 " + (yTop + yBot) / 2 + ")"
     }, "\u98CE\u9669\uFF08\u9519\u8BEF\u7387\uFF09"));
+    const guide = s("line", { class: "svg-guide", x1: x0, x2: x0, y1: yTop, y2: yBot, visibility: "hidden" });
+    const focus = s("circle", { class: "svg-dot--focus", cx: x0, cy: yBot, r: 4.5, visibility: "hidden" });
+    const overlay = s("rect", { class: "svg-hit-area", x: x0, y: yTop, width: x1 - x0, height: yBot - yTop, fill: "transparent" });
+    svg.appendChild(guide);
+    svg.appendChild(focus);
+    svg.appendChild(overlay);
     container.appendChild(svg);
-    capEl.textContent = "\u6309\u7F6E\u4FE1\u5EA6\u4ECE\u9AD8\u5230\u4F4E\u4FDD\u7559\u6837\u672C\uFF1A\u6A2A\u8F74\u4E3A\u4FDD\u7559\u6BD4\u4F8B\uFF0C\u7EB5\u8F74\u4E3A\u4FDD\u7559\u6837\u672C\u4E2D\u7684\u9519\u8BEF\u7387\uFF0C\u66F2\u7EBF\u8D8A\u4F4E\u8D8A\u597D\u3002" + (rc.operating ? "\u7EA2\u5708\u4E3A\u540E\u7AEF\u6807\u6CE8\u7684\u5F53\u524D\u5DE5\u4F5C\u70B9\uFF0C\u4EC5\u4F5C\u4F4D\u7F6E\u6807\u8BB0\uFF0C\u754C\u9762\u4E0D\u63D0\u4F9B\u9608\u503C\u8C03\u8282\u3002" : "\u754C\u9762\u4E0D\u63D0\u4F9B\u9608\u503C\u8C03\u8282\u3002");
+    const tip = ensureTip(container);
+    const setHover = (ev) => {
+      const me = ev;
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const vx = (me.clientX - rect.left) / rect.width * W;
+      const cov = Math.max(0, Math.min(1, (vx - x0) / (x1 - x0)));
+      const p = pts[nearestPointIndex(pts, cov)];
+      const px = sx(p.coverage);
+      guide.setAttribute("x1", String(px));
+      guide.setAttribute("x2", String(px));
+      guide.setAttribute("visibility", "visible");
+      focus.setAttribute("cx", String(px));
+      focus.setAttribute("cy", String(sy(p.risk)));
+      focus.setAttribute("visibility", "visible");
+      const keptText = p.kept !== null ? fmtInt(p.kept) + " \u6761" : nTotal !== null ? "\u2248 " + fmtInt(Math.round(p.coverage * nTotal)) + " \u6761\uFF08\u6309\u8986\u76D6\u7387\u6298\u7B97\uFF09" : "\u540E\u7AEF\u672A\u63D0\u4F9B";
+      const lines = [
+        "\u98CE\u9669\uFF08\u9519\u8BEF\u7387\uFF09 " + fmtPct(p.risk, 2),
+        "\u4FDD\u7559\u6570 " + keptText
+      ];
+      if (p.rejected !== null) lines.push("\u62D2\u7B54\u6570 " + fmtInt(p.rejected) + " \u6761");
+      if (p.threshold !== null) lines.push("\u7F6E\u4FE1\u5EA6\u9608\u503C " + p.threshold);
+      if (baselineRisk !== null) lines.push("\u968F\u673A\u57FA\u7EBF " + fmtPct(baselineRisk, 2));
+      showTip(tip, container, me.clientX, me.clientY, "\u8986\u76D6\u7387 " + fmtPct(p.coverage, 2), lines);
+    };
+    const clearHover = () => {
+      guide.setAttribute("visibility", "hidden");
+      focus.setAttribute("visibility", "hidden");
+      hideTip(tip);
+    };
+    overlay.addEventListener("mousemove", setHover);
+    overlay.addEventListener("mouseleave", clearHover);
+    const opText = rc.operating ? "\u7EA2\u5708\u4E3A\u540E\u7AEF\u6807\u6CE8\u7684\u5F53\u524D\u5DE5\u4F5C\u70B9\uFF08\u8986\u76D6 " + fmtPct(rc.operating.coverage, 2) + "\u3001\u98CE\u9669 " + fmtPct(rc.operating.risk, 2) + "\uFF09\uFF0C\u4EC5\u4F5C\u4F4D\u7F6E\u6807\u8BB0\uFF0C\u754C\u9762\u4E0D\u63D0\u4F9B\u9608\u503C\u8C03\u8282\u3002" : rc.operatingProvided ? "\u540E\u7AEF\u63D0\u4F9B\u4E86 operating_point \u5B57\u6BB5\u4F46\u65E0\u6CD5\u89E3\u6790\uFF0C\u56FE\u4E2D\u4E0D\u6807\u6CE8\u5DE5\u4F5C\u70B9\u3002" : "\u540E\u7AEF\u672A\u63D0\u4F9B\u5DE5\u4F5C\u70B9\uFF08operating_point\uFF09\uFF0C\u56FE\u4E2D\u4E0D\u6807\u6CE8\u5DE5\u4F5C\u70B9\u3002";
+    capEl.textContent = "\u6309\u7F6E\u4FE1\u5EA6\u4ECE\u9AD8\u5230\u4F4E\u4FDD\u7559\u6837\u672C\uFF1A\u6A2A\u8F74\u4E3A\u4FDD\u7559\u6BD4\u4F8B\uFF0C\u7EB5\u8F74\u4E3A\u4FDD\u7559\u6837\u672C\u4E2D\u7684\u9519\u8BEF\u7387\uFF0C\u66F2\u7EBF\u8D8A\u4F4E\u8D8A\u597D\uFF1B\u6D45\u8272\u9634\u5F71\u4E3A\u66F2\u7EBF\u4E0B\u9762\u79EF\u3002" + (baselineRisk !== null ? "\u865A\u7EBF\u4E3A\u968F\u673A\u62D2\u7B54\u57FA\u7EBF\uFF08" + fmtPct(baselineRisk, 2) + "\uFF09" + (rc.baseline && rc.baseline.description ? "\uFF1A" + rc.baseline.description + "\u3002" : "\uFF0C\u5373\u6574\u4F53\u9519\u8BEF\u7387\u5E38\u6570\u7EBF\u3002") : "\u540E\u7AEF\u672A\u63D0\u4F9B\u968F\u673A\u62D2\u7B54\u57FA\u7EBF\uFF0C\u56FE\u4E2D\u4E0D\u7ED8\u5236\u57FA\u7EBF\u3002") + opText + "\u60AC\u505C\u53EF\u67E5\u770B\u8BE5\u70B9\u7684\u8986\u76D6\u7387\u3001\u98CE\u9669\u4E0E\u4FDD\u7559\u6570\u3002";
     const table = h("table", { class: "minitable" });
     table.appendChild(h("thead", null, h(
       "tr",
       null,
       h("th", { scope: "col", text: "\u8986\u76D6\u7387" }),
       h("th", { scope: "col", text: "\u98CE\u9669" }),
+      h("th", { scope: "col", text: "\u4FDD\u7559\u6570" }),
+      h("th", { scope: "col", text: "\u62D2\u7B54\u6570" }),
       h("th", { scope: "col", text: "\u9608\u503C" })
     )));
     const tb = h("tbody");
@@ -2051,11 +2546,511 @@
         null,
         h("th", { scope: "row", text: p.coverage.toFixed(3) }),
         h("td", { text: p.risk.toFixed(4) }),
+        h("td", { text: p.kept === null ? "\u2014" : fmtInt(p.kept) }),
+        h("td", { text: p.rejected === null ? "\u2014" : fmtInt(p.rejected) }),
         h("td", { text: p.threshold === null ? "\u2014" : String(p.threshold) })
       ));
     });
     table.appendChild(tb);
     tableEl.appendChild(table);
+  }
+  var MECH_ORDER = ["negation", "contrast", "both", "plain"];
+  var MECH_LABELS = {
+    negation: "\u542B\u5426\u5B9A",
+    contrast: "\u542B\u8F6C\u6298",
+    both: "\u5426\u5B9A + \u8F6C\u6298",
+    plain: "\u65E0\u6807\u8BB0"
+  };
+  var LENGTH_EDGES = [0, 50, 100, 200, 400];
+  var LENGTH_LABELS = ["< 50", "50\u201399", "100\u2013199", "200\u2013399", "\u2265 400"];
+  function errorKindOf(row) {
+    if (row.label.code === null || row.pred.code === null) return null;
+    if (row.label.code === row.pred.code) return null;
+    return row.label.code === 1 ? "fn" : "fp";
+  }
+  function mechanismOf(row) {
+    const raw = row.slice ? row.slice.trim().toLowerCase() : null;
+    if (raw && MECH_ORDER.indexOf(raw) >= 0) return raw;
+    if (row.negation === null && row.contrast === null) return null;
+    if (row.negation && row.contrast) return "both";
+    if (row.negation) return "negation";
+    if (row.contrast) return "contrast";
+    return "plain";
+  }
+  function lengthBinIndex(len) {
+    for (let i = LENGTH_EDGES.length - 1; i >= 0; i--) {
+      if (len >= LENGTH_EDGES[i]) return i;
+    }
+    return 0;
+  }
+  function buildErrorHistogram(rows) {
+    const errors = rows.filter((r) => errorKindOf(r) !== null && r.conf !== null);
+    const confs = errors.map((r) => r.conf);
+    const minConf = confs.length ? Math.min.apply(null, confs) : 1;
+    const lo = minConf >= 0.5 ? 0.5 : 0;
+    const hi = 1;
+    const nBins = 10;
+    const bins = [];
+    for (let i = 0; i < nBins; i++) {
+      bins.push({ lo: lo + (hi - lo) * i / nBins, hi: lo + (hi - lo) * (i + 1) / nBins, fn: 0, fp: 0 });
+    }
+    let fn = 0;
+    let fp = 0;
+    errors.forEach((r) => {
+      const conf = r.conf;
+      const idx = Math.min(nBins - 1, Math.max(0, Math.floor((conf - lo) / (hi - lo) * nBins)));
+      if (errorKindOf(r) === "fn") {
+        bins[idx].fn += 1;
+        fn += 1;
+      } else {
+        bins[idx].fp += 1;
+        fp += 1;
+      }
+    });
+    return { bins, lo, hi, fn, fp };
+  }
+  function buildMechanismStats(rows) {
+    const acc = {};
+    MECH_ORDER.forEach((k) => {
+      acc[k] = { n: 0, errors: 0 };
+    });
+    let covered = 0;
+    rows.forEach((r) => {
+      const key = mechanismOf(r);
+      if (!key) return;
+      covered += 1;
+      acc[key].n += 1;
+      if (errorKindOf(r) !== null) acc[key].errors += 1;
+    });
+    const groups = MECH_ORDER.map((key) => ({
+      key,
+      name: MECH_LABELS[key] || key,
+      n: acc[key].n,
+      errors: acc[key].errors,
+      rate: acc[key].n ? acc[key].errors / acc[key].n : null
+    }));
+    return { groups, covered };
+  }
+  function buildLengthStats(rows) {
+    const bins = LENGTH_EDGES.map((lo, i) => ({
+      key: "len:" + i,
+      label: LENGTH_LABELS[i] || String(lo),
+      lo,
+      hi: i + 1 < LENGTH_EDGES.length ? LENGTH_EDGES[i + 1] : null,
+      n: 0,
+      errors: 0,
+      rate: null
+    }));
+    let covered = 0;
+    let errors = 0;
+    rows.forEach((r) => {
+      if (r.reviewLength === null) return;
+      const bin = bins[lengthBinIndex(r.reviewLength)];
+      covered += 1;
+      bin.n += 1;
+      if (errorKindOf(r) !== null) {
+        bin.errors += 1;
+        errors += 1;
+      }
+    });
+    bins.forEach((b) => {
+      b.rate = b.n ? b.errors / b.n : null;
+    });
+    return { bins, overall: covered ? errors / covered : null, covered };
+  }
+  function renderErrorHistogram(container, capEl, tableEl, rows) {
+    clear(container);
+    clear(tableEl);
+    const data = buildErrorHistogram(rows);
+    if (!data.fn && !data.fp) {
+      capEl.textContent = "";
+      setChartMeta(container, capEl, false);
+      renderState(container, {
+        kind: "empty",
+        compact: true,
+        title: "\u6CA1\u6709\u53EF\u7EDF\u8BA1\u7684\u9519\u8BEF\u6837\u672C",
+        message: "\u9884\u6D4B\u660E\u7EC6\u4E2D\u6CA1\u6709\u5E26\u771F\u5B9E\u6807\u7B7E\u7684\u9884\u6D4B\u9519\u8BEF\u6837\u672C\uFF0C\u6216\u6CA1\u6709\u53EF\u7528\u7684\u7F6E\u4FE1\u5EA6\u3002"
+      });
+      return;
+    }
+    setChartMeta(container, capEl, true);
+    const W = 460;
+    const H = 300;
+    const x0 = 48;
+    const x1 = 446;
+    const yTop = 22;
+    const yBot = 232;
+    const maxCount = Math.max(1, ...data.bins.map((b) => Math.max(b.fn, b.fp)));
+    const yMax = Math.max(4, Math.ceil(maxCount / 4) * 4);
+    const sx = (v) => x0 + (v - data.lo) / (data.hi - data.lo) * (x1 - x0);
+    const sy = (v) => yBot - v / yMax * (yBot - yTop);
+    const svg = s("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-labelledby": "eh-title eh-desc" });
+    svg.appendChild(s("title", { id: "eh-title" }, "FN \u4E0E FP \u7684\u7F6E\u4FE1\u5EA6\u5206\u5E03"));
+    svg.appendChild(s(
+      "desc",
+      { id: "eh-desc" },
+      "\u5171 " + (data.fn + data.fp) + " \u6761\u9519\u8BEF\uFF1AFN " + data.fn + " \u6761\uFF0CFP " + data.fp + " \u6761\uFF1B\u6A2A\u8F74\u4E3A\u9884\u6D4B\u7C7B\u522B\u7F6E\u4FE1\u5EA6\u3002"
+    ));
+    for (let i = 0; i <= 4; i++) {
+      const v = yMax / 4 * i;
+      svg.appendChild(s("line", { class: "svg-grid", x1: x0, x2: x1, y1: sy(v), y2: sy(v) }));
+      svg.appendChild(s("text", { class: "svg-axis", x: x0 - 8, y: sy(v) + 4, "text-anchor": "end" }, String(Math.round(v))));
+    }
+    data.bins.forEach((b, i) => {
+      const bx = sx(b.lo);
+      const bw = sx(b.hi) - bx;
+      const inner = Math.max(2, bw - 6);
+      const half = inner / 2 - 1;
+      const pairs = [
+        { kind: "fp", count: b.fp, x: bx + 3 },
+        { kind: "fn", count: b.fn, x: bx + 3 + half + 2 }
+      ];
+      pairs.forEach((pair) => {
+        if (!pair.count) return;
+        const y = sy(pair.count);
+        const group = s("g");
+        const rect = s("rect", {
+          class: "svg-bar " + (pair.kind === "fn" ? "svg-bar--fn" : "svg-bar--fp"),
+          x: pair.x,
+          y,
+          width: half,
+          height: Math.max(0, yBot - y),
+          rx: 2
+        });
+        const kindText = pair.kind === "fn" ? "FN\uFF08\u771F\u5B9E\u6B63\u5411 \u2192 \u9884\u6D4B\u8D1F\u5411\uFF09" : "FP\uFF08\u771F\u5B9E\u8D1F\u5411 \u2192 \u9884\u6D4B\u6B63\u5411\uFF09";
+        const rangeText = b.lo.toFixed(2) + "\u2013" + b.hi.toFixed(2);
+        group.appendChild(s("title", null, kindText + "\uFF0C\u7F6E\u4FE1\u5EA6 " + rangeText + "\uFF1A" + pair.count + " \u6761\u3002\u70B9\u51FB\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009\u3002"));
+        group.appendChild(rect);
+        const isLast = i === data.bins.length - 1;
+        const lo = b.lo;
+        const hi = b.hi;
+        makeHit(group, {
+          key: "hist:" + pair.kind + ":" + i,
+          source: "FN/FP \u7F6E\u4FE1\u5EA6\u5206\u5E03",
+          label: kindText + " \xB7 \u7F6E\u4FE1\u5EA6 " + rangeText,
+          filters: {
+            correct: "wrong",
+            label: pair.kind === "fn" ? "1" : "0",
+            pred: pair.kind === "fn" ? "0" : "1",
+            sort: "conf_desc"
+          },
+          test: (row) => row.conf !== null && row.conf >= lo && (isLast ? row.conf <= hi : row.conf < hi)
+        }, kindText + "\uFF0C\u7F6E\u4FE1\u5EA6 " + rangeText + "\uFF0C" + pair.count + " \u6761\uFF0C\u70B9\u51FB\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009");
+        svg.appendChild(group);
+      });
+    });
+    svg.appendChild(s("line", { class: "svg-axis-line", x1: x0, x2: x1, y1: yBot, y2: yBot }));
+    data.bins.forEach((b, i) => {
+      if (i % 2 !== 0) return;
+      svg.appendChild(s("text", { class: "svg-axis", x: sx(b.lo), y: yBot + 18, "text-anchor": "middle" }, b.lo.toFixed(2)));
+    });
+    svg.appendChild(s("text", { class: "svg-axis", x: x1, y: yBot + 18, "text-anchor": "end" }, data.hi.toFixed(2)));
+    svg.appendChild(s("text", { class: "svg-label", x: (x0 + x1) / 2, y: H - 12, "text-anchor": "middle" }, "\u9884\u6D4B\u7C7B\u522B\u7F6E\u4FE1\u5EA6"));
+    svg.appendChild(s("text", {
+      class: "svg-label",
+      x: 16,
+      y: (yTop + yBot) / 2,
+      "text-anchor": "middle",
+      transform: "rotate(-90 16 " + (yTop + yBot) / 2 + ")"
+    }, "\u9519\u8BEF\u6761\u6570"));
+    container.appendChild(svg);
+    container.appendChild(legend([
+      { cls: "swatch--fp", text: "FP\uFF08\u771F\u5B9E\u8D1F\u5411 \u2192 \u9884\u6D4B\u6B63\u5411\uFF09" },
+      { cls: "swatch--fn", text: "FN\uFF08\u771F\u5B9E\u6B63\u5411 \u2192 \u9884\u6D4B\u8D1F\u5411\uFF09" }
+    ]));
+    capEl.textContent = "\u4EC5\u7EDF\u8BA1\u9884\u6D4B\u9519\u8BEF\u7684\u6837\u672C\uFF0C\u5171 " + fmtInt(data.fn + data.fp) + " \u6761\uFF08FN " + fmtInt(data.fn) + " \u6761\u3001FP " + fmtInt(data.fp) + " \u6761\uFF09\uFF1B\u6A2A\u8F74\u4E3A\u9884\u6D4B\u7C7B\u522B\u7F6E\u4FE1\u5EA6\uFF0C\u533A\u95F4 [" + data.lo.toFixed(2) + ", " + data.hi.toFixed(2) + "] \u7B49\u5BBD 10 \u7BB1\u3002\u70B9\u51FB\u67F1\u4F53\u53EF\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009\u5BF9\u5E94\u6837\u672C\uFF0C\u518D\u6B21\u70B9\u51FB\u53D6\u6D88\u3002";
+    const table = h("table", { class: "minitable" });
+    table.appendChild(h("thead", null, h(
+      "tr",
+      null,
+      h("th", { scope: "col", text: "\u7F6E\u4FE1\u5EA6\u533A\u95F4" }),
+      h("th", { scope: "col", text: "FN" }),
+      h("th", { scope: "col", text: "FP" }),
+      h("th", { scope: "col", text: "\u5408\u8BA1" })
+    )));
+    const tb = h("tbody");
+    data.bins.forEach((b) => {
+      tb.appendChild(h(
+        "tr",
+        null,
+        h("th", { scope: "row", text: b.lo.toFixed(2) + "\u2013" + b.hi.toFixed(2) }),
+        h("td", { text: fmtInt(b.fn) }),
+        h("td", { text: fmtInt(b.fp) }),
+        h("td", { text: fmtInt(b.fn + b.fp) })
+      ));
+    });
+    table.appendChild(tb);
+    tableEl.appendChild(table);
+  }
+  function renderMechanismGroups(container, capEl, tableEl, rows) {
+    clear(container);
+    clear(tableEl);
+    const data = buildMechanismStats(rows);
+    if (!data.covered) {
+      capEl.textContent = "";
+      setChartMeta(container, capEl, false);
+      renderState(container, {
+        kind: "empty",
+        compact: true,
+        title: "\u672A\u63D0\u4F9B\u8BED\u8A00\u673A\u5236\u5206\u7EC4",
+        message: "\u9884\u6D4B\u660E\u7EC6\u672A\u5305\u542B slice\u3001negation \u6216 contrast \u5B57\u6BB5\uFF0C\u65E0\u6CD5\u6309\u8BED\u8A00\u673A\u5236\u5206\u7EC4\u3002"
+      });
+      return;
+    }
+    setChartMeta(container, capEl, true);
+    const W = 460;
+    const labelX = 96;
+    const barX0 = 106;
+    const barX1 = 300;
+    const numX = 448;
+    const rowH = 46;
+    const top = 30;
+    const H = top + rowH * data.groups.length + 30;
+    const maxErrors = Math.max(1, ...data.groups.map((g) => g.errors));
+    const svg = s("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-labelledby": "mech-title mech-desc" });
+    svg.appendChild(s("title", { id: "mech-title" }, "\u8BED\u8A00\u673A\u5236\u5206\u7EC4\u7684\u9519\u8BEF\u6570\u4E0E\u9519\u8BEF\u7387"));
+    svg.appendChild(s(
+      "desc",
+      { id: "mech-desc" },
+      data.groups.map((g) => g.name + " " + g.errors + "/" + g.n).join("\uFF1B") + "\u3002"
+    ));
+    data.groups.forEach((g, i) => {
+      const y = top + i * rowH;
+      const group = s("g");
+      const rateText = g.rate === null ? "\u2014" : fmtPct(g.rate, 1);
+      group.appendChild(s(
+        "title",
+        null,
+        g.name + "\uFF1A\u6837\u672C " + g.n + " \u6761\uFF0C\u9519\u8BEF " + g.errors + " \u6761\uFF0C\u9519\u8BEF\u7387 " + rateText + "\u3002\u70B9\u51FB\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009\u3002"
+      ));
+      group.appendChild(s("text", { class: "svg-label", x: labelX, y: y + 24, "text-anchor": "end" }, g.name));
+      group.appendChild(s("rect", { class: "svg-bar--track", x: barX0, y: y + 10, width: barX1 - barX0, height: 18, rx: 3 }));
+      if (g.errors > 0) {
+        group.appendChild(s("rect", {
+          class: "svg-bar svg-bar--err",
+          x: barX0,
+          y: y + 10,
+          width: Math.max(2, (barX1 - barX0) * g.errors / maxErrors),
+          height: 18,
+          rx: 3
+        }));
+      }
+      group.appendChild(s(
+        "text",
+        { class: "svg-num", x: numX, y: y + 24, "text-anchor": "end" },
+        g.n ? g.errors + " / " + g.n + " \xB7 " + rateText : "\u65E0\u6837\u672C"
+      ));
+      const key = g.key;
+      makeHit(group, {
+        key: "mech:" + key,
+        source: "\u8BED\u8A00\u673A\u5236\u5206\u7EC4",
+        label: g.name + "\uFF08" + g.errors + " / " + g.n + " \u6761\u9519\u8BEF\uFF09",
+        filters: { sort: "error_first" },
+        test: (row) => mechanismOf(row) === key
+      }, g.name + "\uFF1A\u6837\u672C " + g.n + " \u6761\uFF0C\u9519\u8BEF " + g.errors + " \u6761\uFF0C\u70B9\u51FB\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009");
+      svg.appendChild(group);
+    });
+    svg.appendChild(s("text", { class: "svg-axis", x: barX0, y: H - 12 }, "\u6A2A\u6761\u957F\u5EA6 = \u9519\u8BEF\u6761\u6570\uFF08\u6700\u591A " + fmtInt(maxErrors) + " \u6761\uFF09\uFF1B\u53F3\u4FA7\u4E3A \u9519\u8BEF\u6570 / \u6837\u672C\u6570 \xB7 \u9519\u8BEF\u7387"));
+    container.appendChild(svg);
+    capEl.textContent = "\u6309\u8BED\u8A00\u673A\u5236\u5206\u7EC4\u7EDF\u8BA1\u9884\u6D4B\u660E\u7EC6\uFF1A\u6A2A\u6761\u4E3A\u9519\u8BEF\u6761\u6570\uFF0C\u53F3\u4FA7\u4E3A\u9519\u8BEF\u6570 / \u6837\u672C\u6570\u4E0E\u9519\u8BEF\u7387\u3002\u5206\u7EC4\u6807\u8BB0\u6765\u81EA\u540E\u7AEF\u89C4\u5219\u5019\u9009\uFF08slice / negation / contrast\uFF09\uFF0C\u4EC5\u7528\u4E8E\u5B9A\u4F4D\u590D\u67E5\u5BF9\u8C61\u3002\u70B9\u51FB\u4EFB\u4E00\u5206\u7EC4\u53EF\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009\u3002";
+    const table = h("table", { class: "minitable" });
+    table.appendChild(h("thead", null, h(
+      "tr",
+      null,
+      h("th", { scope: "col", text: "\u5206\u7EC4" }),
+      h("th", { scope: "col", text: "\u6837\u672C\u6570" }),
+      h("th", { scope: "col", text: "\u9519\u8BEF\u6570" }),
+      h("th", { scope: "col", text: "\u9519\u8BEF\u7387" })
+    )));
+    const tb = h("tbody");
+    data.groups.forEach((g) => {
+      tb.appendChild(h(
+        "tr",
+        null,
+        h("th", { scope: "row", text: g.name }),
+        h("td", { text: fmtInt(g.n) }),
+        h("td", { text: fmtInt(g.errors) }),
+        h("td", { text: g.rate === null ? "\u2014" : fmt4(g.rate) })
+      ));
+    });
+    table.appendChild(tb);
+    tableEl.appendChild(table);
+  }
+  function renderLengthBins(container, capEl, tableEl, rows) {
+    clear(container);
+    clear(tableEl);
+    const data = buildLengthStats(rows);
+    if (!data.covered) {
+      capEl.textContent = "";
+      setChartMeta(container, capEl, false);
+      renderState(container, {
+        kind: "empty",
+        compact: true,
+        title: "\u6CA1\u6709\u53EF\u7528\u7684\u8BC4\u8BBA\u957F\u5EA6",
+        message: "\u9884\u6D4B\u660E\u7EC6\u672A\u5305\u542B review_length \u5B57\u6BB5\uFF0C\u4E14\u8BC4\u8BBA\u6587\u672C\u4E3A\u7A7A\u3002"
+      });
+      return;
+    }
+    setChartMeta(container, capEl, true);
+    const W = 460;
+    const H = 300;
+    const x0 = 52;
+    const x1 = 446;
+    const yTop = 26;
+    const yBot = 216;
+    const maxRate = Math.max.apply(null, data.bins.map((b) => b.rate === null ? 0 : b.rate).concat([data.overall === null ? 0 : data.overall]));
+    const yMax = niceMax(maxRate);
+    const sy = (v) => yBot - v / yMax * (yBot - yTop);
+    const band = (x1 - x0) / data.bins.length;
+    const barW = Math.min(46, band - 22);
+    const svg = s("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-labelledby": "len-title len-desc" });
+    svg.appendChild(s("title", { id: "len-title" }, "\u8BC4\u8BBA\u957F\u5EA6\u5206\u7BB1\u7684\u9519\u8BEF\u7387"));
+    svg.appendChild(s(
+      "desc",
+      { id: "len-desc" },
+      data.bins.map((b) => b.label + " \u5B57\u7B26\uFF1A" + (b.rate === null ? "\u65E0\u6837\u672C" : fmtPct(b.rate, 1))).join("\uFF1B") + "\u3002"
+    ));
+    for (let i = 0; i <= 4; i++) {
+      const v = yMax / 4 * i;
+      svg.appendChild(s("line", { class: "svg-grid", x1: x0, x2: x1, y1: sy(v), y2: sy(v) }));
+      svg.appendChild(s("text", { class: "svg-axis", x: x0 - 8, y: sy(v) + 4, "text-anchor": "end" }, fmtPct(v, 0)));
+    }
+    if (data.overall !== null) {
+      svg.appendChild(s("line", { class: "svg-baseline", x1: x0, x2: x1, y1: sy(data.overall), y2: sy(data.overall) }));
+      svg.appendChild(s("text", {
+        class: "svg-axis svg-halo",
+        x: x1 - 4,
+        y: sy(data.overall) - 6,
+        "text-anchor": "end"
+      }, "\u6574\u4F53\u9519\u8BEF\u7387 " + fmtPct(data.overall, 2)));
+    }
+    data.bins.forEach((b, i) => {
+      const cx = x0 + band * i + band / 2;
+      const group = s("g");
+      const rateText = b.rate === null ? "\u65E0\u6837\u672C" : fmtPct(b.rate, 1);
+      group.appendChild(s(
+        "title",
+        null,
+        "\u8BC4\u8BBA\u957F\u5EA6 " + b.label + " \u5B57\u7B26\uFF1A\u6837\u672C " + b.n + " \u6761\uFF0C\u9519\u8BEF " + b.errors + " \u6761\uFF0C\u9519\u8BEF\u7387 " + rateText + "\u3002\u70B9\u51FB\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009\u3002"
+      ));
+      if (b.rate !== null) {
+        const y = sy(b.rate);
+        group.appendChild(s("rect", {
+          class: "svg-bar svg-bar--err",
+          x: cx - barW / 2,
+          y,
+          width: barW,
+          height: Math.max(0, yBot - y),
+          rx: 2
+        }));
+        group.appendChild(s("text", { class: "svg-num", x: cx, y: y - 6, "text-anchor": "middle" }, rateText));
+      } else {
+        group.appendChild(s("text", { class: "svg-axis", x: cx, y: yBot - 6, "text-anchor": "middle" }, "\u65E0\u6837\u672C"));
+      }
+      group.appendChild(s("text", { class: "svg-axis", x: cx, y: yBot + 18, "text-anchor": "middle" }, b.label));
+      group.appendChild(s("text", { class: "svg-axis", x: cx, y: yBot + 34, "text-anchor": "middle" }, "n=" + fmtInt(b.n)));
+      const lo = b.lo;
+      const hi = b.hi;
+      makeHit(group, {
+        key: b.key,
+        source: "\u8BC4\u8BBA\u957F\u5EA6\u5206\u7BB1",
+        label: b.label + " \u5B57\u7B26\uFF08" + b.errors + " / " + b.n + " \u6761\u9519\u8BEF\uFF09",
+        filters: { sort: "error_first" },
+        test: (row) => row.reviewLength !== null && row.reviewLength >= lo && (hi === null || row.reviewLength < hi)
+      }, "\u8BC4\u8BBA\u957F\u5EA6 " + b.label + " \u5B57\u7B26\uFF1A\u6837\u672C " + b.n + " \u6761\uFF0C\u9519\u8BEF " + b.errors + " \u6761\uFF0C\u70B9\u51FB\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009");
+      svg.appendChild(group);
+    });
+    svg.appendChild(s("line", { class: "svg-axis-line", x1: x0, x2: x1, y1: yBot, y2: yBot }));
+    svg.appendChild(s("text", { class: "svg-label", x: (x0 + x1) / 2, y: H - 10, "text-anchor": "middle" }, "\u8BC4\u8BBA\u957F\u5EA6\uFF08\u5B57\u7B26\uFF09"));
+    svg.appendChild(s("text", {
+      class: "svg-label",
+      x: 16,
+      y: (yTop + yBot) / 2,
+      "text-anchor": "middle",
+      transform: "rotate(-90 16 " + (yTop + yBot) / 2 + ")"
+    }, "\u9519\u8BEF\u7387"));
+    container.appendChild(svg);
+    capEl.textContent = "\u6309\u8BC4\u8BBA\u957F\u5EA6\uFF08\u5B57\u7B26\u6570\uFF0C\u540E\u7AEF review_length\uFF0C\u7F3A\u5931\u65F6\u6309\u8BC4\u8BBA\u6587\u672C\u957F\u5EA6\u8BA1\u7B97\uFF09\u5206\u7BB1\u7EDF\u8BA1\u9519\u8BEF\u7387\uFF1B\u865A\u7EBF\u4E3A\u540C\u4E00\u6279\u6837\u672C\u7684\u6574\u4F53\u9519\u8BEF\u7387" + (data.overall === null ? "" : "\uFF08" + fmtPct(data.overall, 2) + "\uFF09") + "\u3002\u70B9\u51FB\u4EFB\u4E00\u5206\u7BB1\u53EF\u5728\u9884\u6D4B\u660E\u7EC6\u4E2D\u7B5B\u9009\u8BE5\u957F\u5EA6\u533A\u95F4\u7684\u6837\u672C\u3002";
+    const table = h("table", { class: "minitable" });
+    table.appendChild(h("thead", null, h(
+      "tr",
+      null,
+      h("th", { scope: "col", text: "\u957F\u5EA6\u533A\u95F4\uFF08\u5B57\u7B26\uFF09" }),
+      h("th", { scope: "col", text: "\u6837\u672C\u6570" }),
+      h("th", { scope: "col", text: "\u9519\u8BEF\u6570" }),
+      h("th", { scope: "col", text: "\u9519\u8BEF\u7387" })
+    )));
+    const tb = h("tbody");
+    data.bins.forEach((b) => {
+      tb.appendChild(h(
+        "tr",
+        null,
+        h("th", { scope: "row", text: b.label }),
+        h("td", { text: fmtInt(b.n) }),
+        h("td", { text: fmtInt(b.errors) }),
+        h("td", { text: b.rate === null ? "\u2014" : fmt4(b.rate) })
+      ));
+    });
+    table.appendChild(tb);
+    tableEl.appendChild(table);
+  }
+  function renderErrorCharts() {
+    const busyBox = $("#analysis-busy");
+    if (state.busy) {
+      state.pendingRender = true;
+      if (busyBox) busyBox.hidden = false;
+      return;
+    }
+    const targets = [$("#chart-errhist"), $("#chart-mech"), $("#chart-length")];
+    const caps = [$("#cap-errhist"), $("#cap-mech"), $("#cap-length")];
+    const tables = [$("#table-errhist"), $("#table-mech"), $("#table-length")];
+    const p = state.predictions;
+    if (p.error) {
+      caps.forEach((c, i) => {
+        c.textContent = "";
+        setChartMeta(targets[i], c, false);
+      });
+      tables.forEach((t) => clear(t));
+      targets.forEach((box) => renderState(box, {
+        kind: "error",
+        compact: true,
+        title: "\u9884\u6D4B\u660E\u7EC6\u52A0\u8F7D\u5931\u8D25",
+        message: p.error ? p.error.message : "",
+        retry: () => {
+          void loadPredictions().then(renderErrorCharts);
+        }
+      }));
+      refreshExportButtons();
+      return;
+    }
+    if (!p.loaded) {
+      targets.forEach((box, i) => {
+        setChartMeta(box, caps[i], false);
+        renderState(box, { kind: "loading" });
+      });
+      tables.forEach((t) => clear(t));
+      refreshExportButtons();
+      return;
+    }
+    if (!p.rows.length) {
+      caps.forEach((c, i) => {
+        c.textContent = "";
+        setChartMeta(targets[i], c, false);
+      });
+      tables.forEach((t) => clear(t));
+      targets.forEach((box) => renderState(box, {
+        kind: "empty",
+        compact: true,
+        title: "\u6CA1\u6709\u9884\u6D4B\u660E\u7EC6",
+        message: "\u540E\u7AEF\u8FD4\u56DE\u4E86\u7A7A\u5217\u8868\uFF0C\u65E0\u6CD5\u7EDF\u8BA1\u9519\u8BEF\u5206\u5E03\u3002"
+      }));
+      refreshExportButtons();
+      return;
+    }
+    renderErrorHistogram(targets[0], caps[0], tables[0], p.rows);
+    renderMechanismGroups(targets[1], caps[1], tables[1], p.rows);
+    renderLengthBins(targets[2], caps[2], tables[2], p.rows);
+    refreshExportButtons();
   }
   function renderSlices(a) {
     const body = $("#slices-body");
@@ -2142,6 +3137,7 @@
         message: state.analysisError ? state.analysisError.message : "",
         retry: loadAnalysis
       });
+      renderErrorCharts();
       return;
     }
     if (!state.analysis) {
@@ -2150,6 +3146,7 @@
         renderState(box, { kind: "loading" });
       });
       renderState($("#slices-body"), { kind: "loading" });
+      renderErrorCharts();
       return;
     }
     const a = state.analysis;
@@ -2157,6 +3154,8 @@
     renderReliability(targets[1], caps[1], tables[1], a.reliability);
     renderRiskCoverage(targets[2], caps[2], tables[2], a.riskCoverage);
     renderSlices(a);
+    renderErrorCharts();
+    refreshExportButtons();
   }
   function renderOod() {
     const stateBox = $("#ood-state");
@@ -2180,18 +3179,53 @@
       renderState(stateBox, { kind: "loading" });
       return;
     }
-    const entries = state.analysis.ood;
+    const analysis = state.analysis;
+    const ext = analysis.externalDiagnostic;
+    let entries = analysis.ood;
+    if (ext) {
+      if (ext.exists === false) {
+        body.hidden = true;
+        clear(body);
+        renderState(stateBox, {
+          kind: "empty",
+          title: "\u6CA1\u6709\u57DF\u5916\u8BCA\u65AD\u6570\u636E",
+          message: (ext.note ? ext.note + " " : "") + "\u540E\u7AEF\u62A5\u544A external_diagnostic.exists=false\uFF0Ctransfer_summary \u4E0D\u5B58\u5728\u3002",
+          detail: ext.source ? "\u6765\u6E90\u8DEF\u5F84\uFF1A" + ext.source : "",
+          retry: loadAnalysis
+        });
+        return;
+      }
+      if (!ext.summary) {
+        body.hidden = true;
+        clear(body);
+        renderState(stateBox, {
+          kind: "empty",
+          title: "\u57DF\u5916\u8BCA\u65AD\u6CA1\u6709\u53EF\u5C55\u793A\u7684\u6570\u636E",
+          message: ext.exists === true ? "\u540E\u7AEF\u62A5\u544A external_diagnostic.exists=true\uFF0C\u4F46 summary \u7F3A\u5931\u6216\u4E0D\u662F\u5BF9\u8C61\u3002" : "external_diagnostic \u672A\u63D0\u4F9B\u53EF\u8BC6\u522B\u7684 summary \u5BF9\u8C61\u3002",
+          detail: ext.source ? "\u6765\u6E90\u8DEF\u5F84\uFF1A" + ext.source : "",
+          retry: loadAnalysis
+        });
+        return;
+      }
+      entries = normalizeExternalSummary(ext.summary);
+    }
     if (!entries.length) {
       body.hidden = true;
       renderState(stateBox, {
         kind: "empty",
         title: "\u6CA1\u6709\u57DF\u5916\u8BCA\u65AD\u6570\u636E",
-        message: "/api/analysis \u672A\u5305\u542B ood\uFF08\u6216\u540C\u7C7B\uFF09\u5B57\u6BB5\u3002",
+        message: ext ? "/api/analysis \u7684 external_diagnostic.summary \u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u6307\u6807\u6761\u76EE\u3002" : "/api/analysis \u672A\u5305\u542B ood\uFF08\u6216\u540C\u7C7B\uFF09\u5B57\u6BB5\u3002",
         retry: loadAnalysis
       });
       return;
     }
     clear(stateBox);
+    if (ext && (ext.note || ext.source)) {
+      const meta = h("div", { style: "margin-bottom: var(--sp-4)" });
+      if (ext.note) meta.appendChild(h("p", { class: "card__hint", text: ext.note }));
+      if (ext.source) meta.appendChild(h("p", { class: "card__hint mono", text: "\u6765\u6E90\uFF1A" + ext.source }));
+      stateBox.appendChild(meta);
+    }
     clear(body);
     body.hidden = false;
     entries.forEach((entry) => {
@@ -2603,6 +3637,8 @@
     $("#dropzone").classList.toggle("is-disabled", r.active);
     $("#run-lock-note").hidden = !r.active;
     $("#reload-all").disabled = r.active;
+    const historyBtn = $("#run-history-refresh");
+    if (historyBtn) historyBtn.disabled = r.active;
     $("#analysis-busy").hidden = !r.active;
     document.body.setAttribute("data-busy", r.active ? "true" : "false");
     const hint = $("#run-hint");
@@ -3095,6 +4131,7 @@
     setBusy(false);
     renderRunStatus();
     renderRunResult();
+    void loadRunHistory();
   }
   async function loadRunArtifacts(runId) {
     const r = state.run;
@@ -3119,6 +4156,329 @@
       r.metaJson = null;
     }
     if (r.phase === "success" && r.runId === runId) renderRunResult();
+  }
+  var historyItems = [];
+  var historyError = null;
+  var historyLoaded = false;
+  function mapStatusKey(raw) {
+    const key = raw ? raw.trim().toLowerCase() : "";
+    return Object.prototype.hasOwnProperty.call(STATUS_MAP, key) ? STATUS_MAP[key] : "unknown";
+  }
+  function historyCandidates(item) {
+    const out = [];
+    const push = (v) => {
+      if (isObj(v)) out.push(v);
+    };
+    push(item.timing);
+    push(item.timings);
+    push(item.metrics);
+    const summary = isObj(item.summary) ? item.summary : null;
+    if (summary) {
+      push(summary.meta_content);
+      const worker = isObj(summary.worker) ? summary.worker : null;
+      if (worker) {
+        push(worker.timing);
+        const ws = isObj(worker.summary) ? worker.summary : null;
+        if (ws) {
+          push(ws.meta_content);
+          push(ws);
+        }
+        push(worker.service_startup);
+        push(worker);
+      }
+      push(summary);
+    }
+    push(item.meta);
+    push(item.meta_content);
+    push(item.worker);
+    push(item);
+    return out;
+  }
+  function parseTimeMs(value) {
+    if (!value) return null;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  function normalizeHistoryItem(raw) {
+    if (!isObj(raw)) return null;
+    const candidates = historyCandidates(raw);
+    const statusRaw = str(pick(raw, "status", "state", "phase", "run_status"));
+    const createdAt = str(pick(raw, "created_at", "created", "submitted_at", "started_at"));
+    const summaryObj = isObj(raw.summary) ? raw.summary : null;
+    const finishedAt = str(pick(raw, "finished_at", "completed_at", "ended_at", "end_at")) || (summaryObj ? str(pick(summaryObj, "finished_at", "completed_at", "ended_at")) : null);
+    const inferenceSec = numChain(candidates, ["inference_sec", "inference_seconds"]);
+    const rows = numChain(candidates, ["num_samples", "n_samples", "rows", "n_rows", "count", "n"]);
+    let avgMs = numChain(candidates, ["avg_inference_ms", "mean_inference_ms", "avg_ms", "mean_ms"]);
+    let avgMsDerived = false;
+    if (avgMs === null && inferenceSec !== null && rows) {
+      avgMs = inferenceSec * 1e3 / rows;
+      avgMsDerived = true;
+    }
+    return {
+      runId: str(pick(raw, "run_id", "id", "runId", "run")),
+      mode: str(pick(raw, "mode", "run_mode")),
+      filename: str(pick(raw, "filename", "file_name", "input_filename", "input_name")) || strChain(candidates, ["input_filename", "filename"]),
+      status: mapStatusKey(statusRaw),
+      statusRaw,
+      createdAt,
+      finishedAt,
+      timeMs: parseTimeMs(finishedAt || createdAt),
+      wallSec: numChain(candidates, ["total_wall_sec", "wall_sec", "elapsed_sec", "run_sec", "total_sec", "duration_sec"]),
+      validationSec: numChain(candidates, ["format_validation_sec", "format_validation_seconds", "validation_sec"]),
+      inferenceSec,
+      avgMs,
+      avgMsDerived,
+      medianMs: numChain(candidates, ["median_inference_ms", "median_ms", "p50_ms"]),
+      p95Ms: numChain(candidates, ["p95_inference_ms", "p95_ms", "p95"]),
+      modelLoadSec: numChain(candidates, ["model_load_sec", "load_sec", "load_seconds"]),
+      modelReused: toBool(pickChain(candidates, ["model_reused", "reused", "model_cached"])),
+      rows
+    };
+  }
+  function parseRunHistory(raw) {
+    const list = Array.isArray(raw) ? raw : firstArray(isObj(raw) ? raw : {}, ["items", "runs", "data", "records", "results"]) || [];
+    return list.map(normalizeHistoryItem).filter((x) => x !== null);
+  }
+  function recentSuccessful(items, limit) {
+    const ok = items.filter((it) => it.status === "success");
+    const sorted = ok.slice().sort((a, b) => {
+      if (a.timeMs === null && b.timeMs === null) return 0;
+      if (a.timeMs === null) return 1;
+      if (b.timeMs === null) return -1;
+      return b.timeMs - a.timeMs;
+    });
+    return sorted.slice(0, limit);
+  }
+  function fmtTimeText(iso) {
+    if (!iso) return "\u2014";
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return iso;
+    const d = new Date(ms);
+    const p = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  function shortLabel(it, index) {
+    const base = it.filename || (it.runId ? it.runId.slice(-8) : "") || "\u8FD0\u884C " + (index + 1);
+    return base.length > 12 ? base.slice(0, 11) + "\u2026" : base;
+  }
+  function shortTime(it) {
+    if (it.timeMs === null) return it.statusRaw || "";
+    const d = new Date(it.timeMs);
+    const p = (n) => String(n).padStart(2, "0");
+    return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+  function niceMaxHistory(v) {
+    if (!(v > 0)) return 1;
+    const exp = Math.pow(10, Math.floor(Math.log10(v)));
+    const f = v / exp;
+    const nice = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
+    return nice * exp;
+  }
+  function renderHistoryChart(box, capEl, runs) {
+    clear(box);
+    if (!runs.length) {
+      capEl.textContent = "";
+      capEl.hidden = true;
+      renderState(box, {
+        kind: "empty",
+        compact: true,
+        title: "\u6682\u65E0\u53EF\u6BD4\u8F83\u7684\u6210\u529F\u8FD0\u884C",
+        message: "\u8FD0\u884C\u5386\u53F2\u4E2D\u6CA1\u6709\u72B6\u6001\u4E3A\u6210\u529F\u7684\u8BB0\u5F55\uFF0C\u5B8C\u6210\u4E00\u6B21\u8FD0\u884C\u540E\u81EA\u52A8\u6BD4\u8F83\u6700\u8FD1 3 \u6B21\u7684\u8017\u65F6\u3002"
+      });
+      return;
+    }
+    capEl.hidden = false;
+    const W = 460;
+    const H = 252;
+    const yTop = 46;
+    const yBot = 170;
+    const panels = [
+      {
+        title: "\u603B\u5899\u949F\u8017\u65F6 (s)",
+        x0: 52,
+        x1: 212,
+        unit: "s",
+        value: (it) => it.wallSec,
+        fmt: (v) => v.toFixed(2)
+      },
+      {
+        title: "\u5355\u6761\u8017\u65F6 (ms)",
+        x0: 268,
+        x1: 428,
+        unit: "ms",
+        value: (it) => it.avgMs,
+        fmt: (v) => v.toFixed(2)
+      }
+    ];
+    const svg = s("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-labelledby": "rh-title rh-desc" });
+    svg.appendChild(s("title", { id: "rh-title" }, "\u6700\u8FD1\u6210\u529F\u8FD0\u884C\u7684\u8017\u65F6\u5BF9\u6BD4"));
+    svg.appendChild(s(
+      "desc",
+      { id: "rh-desc" },
+      runs.map((it, i) => shortLabel(it, i) + "\uFF1A\u603B\u5899\u949F " + (it.wallSec === null ? "\u2014" : it.wallSec.toFixed(2) + " s") + "\uFF0C\u5355\u6761 " + (it.avgMs === null ? "\u2014" : it.avgMs.toFixed(2) + " ms")).join("\uFF1B") + "\u3002"
+    ));
+    panels.forEach((panel) => {
+      const values = runs.map(panel.value);
+      const maxVal = Math.max.apply(null, values.map((v) => v === null ? 0 : v));
+      const yMax = niceMaxHistory(maxVal);
+      const sy = (v) => yBot - v / yMax * (yBot - yTop);
+      const band = (panel.x1 - panel.x0) / runs.length;
+      const barW = Math.min(40, band - 16);
+      svg.appendChild(s("text", { class: "svg-label", x: panel.x0, y: 20 }, panel.title));
+      for (let i = 0; i <= 2; i++) {
+        const v = yMax / 2 * i;
+        svg.appendChild(s("line", { class: "svg-grid", x1: panel.x0, x2: panel.x1, y1: sy(v), y2: sy(v) }));
+        svg.appendChild(s(
+          "text",
+          { class: "svg-axis", x: panel.x0 - 6, y: sy(v) + 4, "text-anchor": "end" },
+          Number.isInteger(v) ? String(v) : v.toFixed(yMax < 1 ? 2 : 1)
+        ));
+      }
+      runs.forEach((it, i) => {
+        const cx = panel.x0 + band * i + band / 2;
+        const value = values[i];
+        const group = s("g");
+        group.appendChild(s(
+          "title",
+          null,
+          (it.filename || it.runId || "\u8FD0\u884C") + "\uFF1A" + panel.title + " " + (value === null ? "\u540E\u7AEF\u672A\u63D0\u4F9B" : panel.fmt(value) + " " + panel.unit)
+        ));
+        if (value !== null) {
+          const y = sy(value);
+          group.appendChild(s("rect", {
+            class: "svg-bar",
+            x: cx - barW / 2,
+            y,
+            width: barW,
+            height: Math.max(0, yBot - y),
+            rx: 2
+          }));
+          group.appendChild(s(
+            "text",
+            { class: "svg-num", x: cx, y: y - 6, "text-anchor": "middle" },
+            (panel.unit === "ms" && it.avgMsDerived ? "\u2248" : "") + panel.fmt(value)
+          ));
+        } else {
+          group.appendChild(s("text", { class: "svg-axis", x: cx, y: yBot - 6, "text-anchor": "middle" }, "\u2014"));
+        }
+        group.appendChild(s("text", { class: "svg-axis", x: cx, y: yBot + 18, "text-anchor": "middle" }, shortLabel(it, i)));
+        group.appendChild(s(
+          "text",
+          { class: "svg-axis", x: cx, y: yBot + 34, "text-anchor": "middle" },
+          shortTime(it) + (it.modelReused === null ? "" : it.modelReused ? " \xB7 \u590D\u7528" : " \xB7 \u91CD\u8F7D")
+        ));
+        svg.appendChild(group);
+      });
+      svg.appendChild(s("line", { class: "svg-axis-line", x1: panel.x0, x2: panel.x1, y1: yBot, y2: yBot }));
+    });
+    box.appendChild(svg);
+    const derived = runs.some((it) => it.avgMsDerived);
+    capEl.textContent = "\u6700\u8FD1 " + runs.length + " \u6B21\u6210\u529F\u8FD0\u884C\uFF08\u6309\u5B8C\u6210\u65F6\u95F4\u5012\u5E8F\uFF09\u3002\u5DE6\uFF1A\u603B\u5899\u949F\u8017\u65F6\uFF1B\u53F3\uFF1A\u5355\u6761\u8017\u65F6\u3002" + (derived ? "\u5E26\u300C\u2248\u300D\u7684\u6570\u503C\u7531 \u63A8\u7406\u8017\u65F6 / \u884C\u6570 \u6298\u7B97\uFF0C\u540E\u7AEF\u672A\u76F4\u63A5\u63D0\u4F9B avg_inference_ms\u3002" : "") + "\u67F1\u4E0B\u4E3A\u6587\u4EF6\u540D\u3001\u65F6\u95F4\u4E0E\u6A21\u578B\u590D\u7528\u60C5\u51B5\u3002";
+  }
+  function statusPill(status, raw) {
+    const cls = status === "success" ? "pill--ok" : status === "failed" || status === "cancelled" ? "pill--err" : status === "running" || status === "queued" ? "pill--run" : "pill--idle";
+    const text = STATUS_TEXT[status] || STATUS_TEXT.unknown;
+    return h("span", { class: "pill " + cls, title: raw ? "\u540E\u7AEF\u72B6\u6001\uFF1A" + raw : "", text });
+  }
+  function historyTable(items) {
+    const wrap = h("div", { class: "tablewrap runhistory__tablewrap" });
+    const table = h("table", { class: "minitable runtable" });
+    table.appendChild(h("thead", null, h(
+      "tr",
+      null,
+      h("th", { scope: "col", text: "\u6587\u4EF6\u540D" }),
+      h("th", { scope: "col", text: "\u65B9\u5F0F" }),
+      h("th", { scope: "col", text: "\u72B6\u6001" }),
+      h("th", { scope: "col", text: "\u5B8C\u6210\u65F6\u95F4" }),
+      h("th", { scope: "col", text: "\u603B\u5899\u949F" }),
+      h("th", { scope: "col", text: "\u63A8\u7406\u8017\u65F6" }),
+      h("th", { scope: "col", text: "\u5355\u6761\u8017\u65F6" }),
+      h("th", { scope: "col", text: "\u6A21\u578B\u590D\u7528" })
+    )));
+    const tb = h("tbody");
+    items.forEach((it) => {
+      const modeText = it.mode === "sample" ? "\u6837\u4F8B\u6F14\u7EC3" : it.mode === "formal" ? "\u6B63\u5F0F\u8FD0\u884C" : it.mode || "\u2014";
+      const timeText = it.finishedAt ? fmtTimeText(it.finishedAt) : it.createdAt ? fmtTimeText(it.createdAt) + "\uFF08\u521B\u5EFA\uFF09" : "\u2014";
+      tb.appendChild(h(
+        "tr",
+        null,
+        h("th", { scope: "row", class: "is-mono", title: it.runId || "", text: it.filename || it.runId || "\u2014" }),
+        h("td", { class: "is-text", text: modeText }),
+        h("td", { class: "is-text" }, statusPill(it.status, it.statusRaw)),
+        h("td", { class: "is-text", text: timeText }),
+        h("td", { text: it.wallSec === null ? "\u2014" : fmtSec(it.wallSec) }),
+        h("td", { text: it.inferenceSec === null ? "\u2014" : fmtSec(it.inferenceSec) }),
+        h("td", { text: it.avgMs === null ? "\u2014" : (it.avgMsDerived ? "\u2248 " : "") + fmtMs(it.avgMs) + " ms" }),
+        h("td", { class: "is-text" }, it.modelReused === null ? h("span", { class: "muted", text: "\u2014" }) : h("span", { class: "chip " + (it.modelReused ? "chip--ok" : "chip--muted"), text: it.modelReused ? "\u590D\u7528" : "\u91CD\u65B0\u52A0\u8F7D" }))
+      ));
+    });
+    table.appendChild(tb);
+    wrap.appendChild(table);
+    return wrap;
+  }
+  function renderRunHistory() {
+    const stateBox = $("#run-history-state");
+    const body = $("#run-history-body");
+    const tableBox = $("#run-history-table");
+    const chartBox = $("#chart-runhistory");
+    const capEl = $("#cap-runhistory");
+    if (!stateBox || !body || !tableBox || !chartBox || !capEl) return;
+    clear(stateBox);
+    clear(tableBox);
+    if (!historyLoaded) {
+      body.hidden = true;
+      renderState(stateBox, { kind: "loading", compact: true });
+      refreshExportButtons();
+      return;
+    }
+    if (historyError) {
+      body.hidden = true;
+      capEl.textContent = "";
+      capEl.hidden = true;
+      clear(chartBox);
+      renderState(stateBox, {
+        kind: "error",
+        compact: true,
+        title: "\u8FD0\u884C\u5386\u53F2\u4E0D\u53EF\u7528",
+        message: historyError,
+        retry: loadRunHistory
+      });
+      refreshExportButtons();
+      return;
+    }
+    if (!historyItems.length) {
+      body.hidden = true;
+      capEl.textContent = "";
+      capEl.hidden = true;
+      clear(chartBox);
+      renderState(stateBox, {
+        kind: "empty",
+        compact: true,
+        title: "\u6682\u65E0\u8FD0\u884C\u8BB0\u5F55",
+        message: "\u5B8C\u6210\u4E00\u6B21\u8FD0\u884C\u540E\uFF0C\u8FD9\u91CC\u4F1A\u5217\u51FA\u5386\u53F2\u8BB0\u5F55\uFF0C\u5E76\u6BD4\u8F83\u6700\u8FD1 3 \u6B21\u6210\u529F\u8FD0\u884C\u7684\u603B\u8017\u65F6\u4E0E\u5355\u6761\u8017\u65F6\u3002"
+      });
+      refreshExportButtons();
+      return;
+    }
+    body.hidden = false;
+    tableBox.appendChild(historyTable(historyItems));
+    renderHistoryChart(chartBox, capEl, recentSuccessful(historyItems, 3));
+    refreshExportButtons();
+  }
+  async function loadRunHistory() {
+    historyLoaded = false;
+    renderRunHistory();
+    try {
+      const data = await request(API.runs, { timeout: 15e3 });
+      historyItems = parseRunHistory(data);
+      historyError = null;
+    } catch (err) {
+      const e = asError(err);
+      historyItems = [];
+      historyError = e.status === 404 || e.status === 405 ? "\u672C\u673A\u670D\u52A1\u5C1A\u672A\u63D0\u4F9B\u8FD0\u884C\u5386\u53F2\u5217\u8868\uFF08GET /api/runs \u8FD4\u56DE HTTP " + e.status + "\uFF09\u3002" : "\u8BFB\u53D6\u8FD0\u884C\u5386\u53F2\u5931\u8D25\uFF1A" + e.message;
+    }
+    historyLoaded = true;
+    renderRunHistory();
   }
   async function handleFile(file) {
     const r = state.run;
@@ -3200,6 +4560,10 @@
       if (e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], "Files") >= 0) e.preventDefault();
     });
     $("#run-start").addEventListener("click", () => void startRun());
+    const historyBtn = $("#run-history-refresh");
+    if (historyBtn) historyBtn.addEventListener("click", () => {
+      if (!state.run.active) void loadRunHistory();
+    });
   }
 
   // src/main.ts
@@ -3209,10 +4573,15 @@
     renderAnalysis();
     renderOod();
     renderProvenance();
+    renderRunHistory();
+  }
+  async function loadPredictionsAndCharts() {
+    await loadPredictions();
+    renderAnalysis();
   }
   async function loadAll() {
     state.pendingRender = false;
-    const tasks = [loadOverview(), loadPredictions(), loadAnalysis(), loadProvenance()];
+    const tasks = [loadOverview(), loadPredictionsAndCharts(), loadAnalysis(), loadProvenance()];
     await Promise.allSettled(tasks);
     state.loadedAt = /* @__PURE__ */ new Date();
     const el = $("#loaded-at");
@@ -3253,6 +4622,7 @@
     });
     $("#f-reset").addEventListener("click", resetFilters);
     $("#f-errors").addEventListener("click", () => {
+      clearChartLink();
       const f = state.predictions.filters;
       f.q = "";
       f.label = "all";
@@ -3302,6 +4672,11 @@
         stepDetail(1);
       }
     });
+    setLinkListener(() => {
+      renderAnalysis();
+    });
+    bindExportButtons();
+    bindPrintButton();
     bindRunEvents();
   }
   function initSectionNav() {
@@ -3335,6 +4710,7 @@
       renderRunStatus();
     }
     loadAll();
+    if (!state.busy) void loadRunHistory();
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", init);

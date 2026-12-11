@@ -6,10 +6,11 @@
 import { $, $$, num, fmtClock, debounce, closeDialog } from './utils';
 import { state, setBusyHooks } from './state';
 import { loadOverview, renderOverview } from './overview';
-import { loadPredictions, renderPredictions, resetFilters, openDetail, stepDetail } from './predictions';
+import { loadPredictions, renderPredictions, resetFilters, clearChartLink, setLinkListener, openDetail, stepDetail } from './predictions';
 import { loadAnalysis, renderAnalysis, renderOod } from './charts';
 import { loadProvenance, renderProvenance } from './provenance';
-import { bindRunEvents, updateRunControls, renderRunStatus, restoreRunId, resumeRun } from './run-panel';
+import { bindRunEvents, updateRunControls, renderRunStatus, restoreRunId, resumeRun, loadRunHistory, renderRunHistory } from './run-panel';
+import { bindExportButtons, bindPrintButton } from './export';
 import type { FilterKey } from './types';
 
 /* ---------- 加载与渲染编排 ---------- */
@@ -20,11 +21,18 @@ function renderAll(): void {
   renderAnalysis();
   renderOod();
   renderProvenance();
+  renderRunHistory();
+}
+
+async function loadPredictionsAndCharts(): Promise<void> {
+  await loadPredictions();
+  /* 错误分布图由预测明细派生，需要在明细加载完成后单独刷新。 */
+  renderAnalysis();
 }
 
 async function loadAll(): Promise<void> {
   state.pendingRender = false;
-  const tasks = [loadOverview(), loadPredictions(), loadAnalysis(), loadProvenance()];
+  const tasks = [loadOverview(), loadPredictionsAndCharts(), loadAnalysis(), loadProvenance()];
   await Promise.allSettled(tasks);
   state.loadedAt = new Date();
   const el = $('#loaded-at');
@@ -66,6 +74,7 @@ function bindEvents(): void {
   $('#f-reset').addEventListener('click', resetFilters);
 
   $('#f-errors').addEventListener('click', () => {
+    clearChartLink();
     const f = state.predictions.filters;
     f.q = ''; f.label = 'all'; f.pred = 'all'; f.slice = 'all';
     f.correct = 'wrong';
@@ -111,6 +120,13 @@ function bindEvents(): void {
     else if (e.key === 'ArrowRight') { e.preventDefault(); stepDetail(1); }
   });
 
+  /* 图表联动变化时刷新图表上的选中高亮 */
+  setLinkListener(() => { renderAnalysis(); });
+
+  /* 导出 PNG 与打印 */
+  bindExportButtons();
+  bindPrintButton();
+
   /* PK 运行面板 */
   bindRunEvents();
 }
@@ -155,6 +171,9 @@ function init(): void {
   }
 
   loadAll();
+
+  /* 运行进行中不额外请求历史；任务结束后由 finishRun 刷新。 */
+  if (!state.busy) void loadRunHistory();
 }
 
 if (document.readyState === 'loading') {

@@ -25,6 +25,8 @@ export interface Prediction {
   probNeg: number | null;
   correct: boolean | null;
   latency: number | null;
+  /** 评论字符数（后端 review_length；缺失时按评论文本长度计算）。 */
+  reviewLength: number | null;
   slice: string | null;
   negation: boolean | null;
   contrast: boolean | null;
@@ -94,11 +96,28 @@ export interface RiskPoint {
   coverage: number;
   risk: number;
   threshold: number | null;
+  /** 后端给出的保留条数（n_kept）；未提供时为 null，界面不推算。 */
+  kept: number | null;
+  /** 后端给出的拒答条数（n_rejected）；未提供时为 null。 */
+  rejected: number | null;
+}
+
+/** 随机拒答基线：均匀随机拒答不改变保留集期望错误率，表现为常数线。 */
+export interface RiskBaseline {
+  risk: number | null;
+  description: string | null;
+  points: RiskPoint[];
 }
 
 export interface RiskCoverageData {
   points: RiskPoint[];
+  /** 后端显式给出的当前工作点；没有则为 null（界面不编造）。 */
   operating: RiskPoint | null;
+  /** 后端是否提供了 operating_point 字段（用于区分「未提供」与「提供但不可解析」）。 */
+  operatingProvided: boolean;
+  baseline: RiskBaseline | null;
+  overallErrorRate: number | null;
+  criterion: string | null;
 }
 
 /** 语言现象切片统计。 */
@@ -139,6 +158,17 @@ export interface OodEntry {
   source: string | null;
 }
 
+/**
+ * /api/analysis 的 external_diagnostic 独立块（ui_data.build_external_diagnostic）。
+ * summary 为 transfer_summary.json 原文；exists=false 时后端明确报告产物不存在。
+ */
+export interface ExternalDiagnostic {
+  exists: boolean | null;
+  summary: Record<string, unknown> | null;
+  source: string | null;
+  note: string | null;
+}
+
 /** /api/analysis 解析结果。 */
 export interface Analysis {
   raw: Record<string, unknown>;
@@ -148,6 +178,7 @@ export interface Analysis {
   slices: SliceEntry[];
   slicesNote: string | null;
   ood: OodEntry[];
+  externalDiagnostic: ExternalDiagnostic | null;
 }
 
 /** /api/provenance 解析结果。 */
@@ -274,6 +305,35 @@ export interface RunSummary {
   runDir: string | null;
 }
 
+/**
+ * GET /api/runs 列表中的一条运行记录（归一化后）。
+ * 约定形状 `{run_id, mode, filename, status, created_at, timing, summary}`；
+ * 任何字段缺失都归一化为 null，界面显示「—」而不推算。
+ */
+export interface RunHistoryItem {
+  runId: string | null;
+  mode: string | null;
+  filename: string | null;
+  /** 归一化后的状态键（success / failed / running / queued / cancelled / unknown）。 */
+  status: string;
+  statusRaw: string | null;
+  createdAt: string | null;
+  finishedAt: string | null;
+  /** 用于排序的时间戳（毫秒）；无法解析时为 null。 */
+  timeMs: number | null;
+  wallSec: number | null;
+  validationSec: number | null;
+  inferenceSec: number | null;
+  avgMs: number | null;
+  /** avgMs 是否由 inference_sec / 行数 推算（界面以「≈」标注）。 */
+  avgMsDerived: boolean;
+  medianMs: number | null;
+  p95Ms: number | null;
+  modelLoadSec: number | null;
+  modelReused: boolean | null;
+  rows: number | null;
+}
+
 /** 由产物 CSV 计算出的统计。 */
 export interface CsvPreviewRow {
   id: string;
@@ -369,6 +429,55 @@ export interface PredictionsState {
   page: number;
   size: number;
   filters: Filters;
+}
+
+/**
+ * 图表 → 预测表联动筛选：点击图表元素后应用到预测明细表。
+ * 只读筛选，不包含任何阈值或调参控件。
+ */
+export interface ChartLink {
+  /** 唯一键，图表据此高亮当前选择。 */
+  key: string;
+  /** 来源图表名。 */
+  source: string;
+  /** 面向用户的筛选描述。 */
+  label: string;
+  /** 同步到工具栏控件的筛选值（仅使用现有控件）。 */
+  filters?: Partial<Filters>;
+  /** 工具栏无法表达的附加条件（置信度区间、长度区间、语言机制分组）。 */
+  test?: (row: Prediction) => boolean;
+}
+
+/** 错误类型：FN = 真实正向误判为负向；FP = 真实负向误判为正向。 */
+export type ErrorKind = 'fn' | 'fp';
+
+/** FN/FP 置信度分布的一个分箱。 */
+export interface ErrorHistBin {
+  lo: number;
+  hi: number;
+  fn: number;
+  fp: number;
+}
+
+/** 语言机制分组（negation / contrast / both / plain）的错误统计。 */
+export interface MechanismGroupStat {
+  key: string;
+  name: string;
+  n: number;
+  errors: number;
+  rate: number | null;
+}
+
+/** 评论长度分箱的错误统计。 */
+export interface LengthBinStat {
+  key: string;
+  label: string;
+  lo: number;
+  /** 上界（不含）；最后一箱为 null 表示无上界。 */
+  hi: number | null;
+  n: number;
+  errors: number;
+  rate: number | null;
 }
 
 /** 概览/分析/血缘各端点的加载状态。 */

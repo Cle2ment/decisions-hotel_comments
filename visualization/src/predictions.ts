@@ -4,7 +4,7 @@
  */
 
 import { $, h, clear, isObj, pick, firstArray, num, str, toBool, normalizeLabel, fieldLabel, fmtInt, fmt4, fmtMs, looksMono, appendKv, openDialog } from './utils';
-import type { Prediction, LabelInfo } from './types';
+import type { Prediction, LabelInfo, ChartLink, Filters } from './types';
 import { state, setEndpointStatus, renderState, busyGuard } from './state';
 import { request, asError } from './api';
 import { API, PAGE_HINT, MAX_PAGES, SLICE_NAMES } from './constants';
@@ -21,6 +21,7 @@ const ROW_ALIASES: Record<string, string[]> = {
   confidence: ['confidence', 'conf', 'score'],
   correct: ['correct', 'is_correct', 'matched'],
   latency: ['latency_ms', 'latency', 'inference_ms', 'ms'],
+  reviewLength: ['review_length', 'length', 'char_length', 'n_chars'],
   slice: ['slice', 'language_slice'],
   negation: ['negation', 'has_negation'],
   contrast: ['contrast', 'has_contrast'],
@@ -50,6 +51,10 @@ export function normalizeRow(raw: unknown, index: number): Prediction {
   let latency = num(pick(r, ...ROW_ALIASES.latency));
   if (latency === null && isObj(r.latency)) latency = num(pick(r.latency, 'mean_ms', 'median_ms'));
 
+  /* 长度优先用后端 review_length；缺失时按评论文本长度计算（口径写入图表说明）。 */
+  let reviewLength = num(pick(r, ...ROW_ALIASES.reviewLength));
+  if (reviewLength === null && review) reviewLength = review.length;
+
   const consumed = new Set<string>();
   for (const key of Object.keys(ROW_ALIASES)) {
     for (const alias of ROW_ALIASES[key]) consumed.add(alias);
@@ -66,6 +71,7 @@ export function normalizeRow(raw: unknown, index: number): Prediction {
     probNeg: probNegRaw !== null ? probNegRaw : (probPos === null ? null : 1 - probPos),
     correct: correct,
     latency: latency,
+    reviewLength: reviewLength,
     slice: str(pick(r, ...ROW_ALIASES.slice)),
     negation: toBool(pick(r, ...ROW_ALIASES.negation)),
     contrast: toBool(pick(r, ...ROW_ALIASES.contrast)),
@@ -180,6 +186,7 @@ function compareNum(a: number | null, b: number | null, desc: boolean): number {
 function applyFilters(): Prediction[] {
   const f = state.predictions.filters;
   const q = f.q.trim().toLowerCase();
+  const linkTest = activeLink && activeLink.test ? activeLink.test : null;
   let rows = state.predictions.rows;
 
   if (q) {
@@ -191,6 +198,7 @@ function applyFilters(): Prediction[] {
   else if (f.correct === 'wrong') rows = rows.filter((r) => r.correct === false);
   else if (f.correct === 'unknown') rows = rows.filter((r) => r.correct === null);
   if (f.slice !== 'all') rows = rows.filter((r) => r.slice === f.slice);
+  if (linkTest) rows = rows.filter((r) => linkTest(r));
 
   const sorted = rows.slice();
   sorted.sort((a, b) => {
@@ -237,6 +245,101 @@ function buildSnippet(text: string, query: string): Snippet {
   };
 }
 
+/* ---------- 图表 → 预测表联动 ---------- */
+
+let activeLink: ChartLink | null = null;
+let linkListener: (() => void) | null = null;
+
+/** main.ts 注册联动变化回调，用于刷新图表上的选中高亮。 */
+export function setLinkListener(fn: (() => void) | null): void {
+  linkListener = fn;
+}
+
+/** 当前联动筛选的唯一键（图表据此高亮）。 */
+export function getActiveLinkKey(): string | null {
+  return activeLink ? activeLink.key : null;
+}
+
+function notifyLink(): void {
+  if (linkListener) linkListener();
+}
+
+function setControlValue(sel: string, value: string): void {
+  const el = $<HTMLSelectElement | HTMLInputElement>(sel);
+  if (!el) return;
+  if (el instanceof HTMLSelectElement && !Array.prototype.some.call(el.options, (o: HTMLOptionElement) => o.value === value)) return;
+  el.value = value;
+}
+
+function syncControls(): void {
+  const f = state.predictions.filters;
+  setControlValue('#f-q', f.q);
+  setControlValue('#f-label', f.label);
+  setControlValue('#f-pred', f.pred);
+  setControlValue('#f-correct', f.correct);
+  setControlValue('#f-slice', f.slice);
+  setControlValue('#f-sort', f.sort);
+}
+
+function renderLinkBar(): void {
+  const bar = $('#pred-linkbar');
+  if (!bar) return;
+  clear(bar);
+  if (!activeLink) { bar.hidden = true; return; }
+  bar.hidden = false;
+  bar.appendChild(h('span', { class: 'linkbar__tag', text: '图表筛选' }));
+  bar.appendChild(h('span', { class: 'linkbar__text', text: activeLink.source + ' · ' + activeLink.label }));
+  bar.appendChild(h('button', {
+    class: 'btn btn--ghost btn--sm',
+    type: 'button',
+    id: 'pred-link-clear',
+    text: '清除图表筛选',
+    onClick: () => { clearChartLink(); },
+  }));
+}
+
+function scrollToTable(): void {
+  const section = document.getElementById('predictions');
+  if (section) {
+    const reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    section.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+  }
+  const bar = $('#pred-linkbar');
+  if (bar && !bar.hidden) {
+    try { bar.focus({ preventScroll: true }); } catch { /* 旧浏览器不支持 preventScroll 时忽略 */ }
+  }
+}
+
+/**
+ * 应用图表联动筛选：先把工具栏恢复为默认，再套用联动条件，
+ * 渲染预测表并滚动到表格区域。再次点击同一图表元素视为取消。
+ */
+export function applyChartLink(link: ChartLink): void {
+  if (activeLink && activeLink.key === link.key) { clearChartLink(); return; }
+  const f = state.predictions.filters;
+  f.q = ''; f.label = 'all'; f.pred = 'all'; f.correct = 'all'; f.slice = 'all'; f.sort = 'conf_desc';
+  if (link.filters) {
+    const extra: Partial<Filters> = link.filters;
+    if (extra.q !== undefined) f.q = extra.q;
+    if (extra.label !== undefined) f.label = extra.label;
+    if (extra.pred !== undefined) f.pred = extra.pred;
+    if (extra.correct !== undefined) f.correct = extra.correct;
+    if (extra.slice !== undefined) f.slice = extra.slice;
+    if (extra.sort !== undefined) f.sort = extra.sort;
+  }
+  activeLink = link;
+  syncControls();
+  state.predictions.page = 1;
+  renderPredictions();
+  notifyLink();
+  scrollToTable();
+}
+
+/** 清除图表联动筛选，并把工具栏恢复为默认状态。 */
+export function clearChartLink(): void {
+  resetFilters();
+}
+
 /* ---------- 渲染 ---------- */
 
 function labelChip(label: LabelInfo): HTMLElement {
@@ -261,8 +364,12 @@ export function renderPredictions(): void {
   if (busyGuard(stateBox)) {
     wrap.hidden = true;
     pager.hidden = true;
+    const bar = $('#pred-linkbar');
+    if (bar) bar.hidden = true;
     return;
   }
+
+  renderLinkBar();
 
   if (p.error) {
     wrap.hidden = true;
@@ -392,7 +499,10 @@ export function resetFilters(): void {
   $<HTMLSelectElement>('#f-slice').value = 'all';
   $<HTMLSelectElement>('#f-sort').value = 'conf_desc';
   state.predictions.page = 1;
+  const hadLink = activeLink !== null;
+  activeLink = null;
   renderPredictions();
+  if (hadLink) notifyLink();
 }
 
 /* ---------- 详情抽屉 ---------- */
@@ -467,6 +577,7 @@ function renderDetail(row: Prediction, pos: number, total: number): void {
   appendKv(dl, '置信度', row.conf === null ? null : fmt4(row.conf), 'is-num');
   appendKv(dl, '正类概率', row.probPos === null ? null : fmt4(row.probPos), 'is-num');
   appendKv(dl, '延迟', row.latency === null ? null : fmtMs(row.latency) + ' ms', 'is-num');
+  appendKv(dl, '评论长度', row.reviewLength === null ? null : fmtInt(row.reviewLength) + ' 字符', 'is-num');
   appendKv(dl, '语言切片', row.slice ? (SLICE_NAMES[row.slice] || row.slice) : null);
   appendKv(dl, '否定标记', row.negation === null ? null : (row.negation ? '命中' : '未命中'));
   appendKv(dl, '转折标记', row.contrast === null ? null : (row.contrast ? '命中' : '未命中'));

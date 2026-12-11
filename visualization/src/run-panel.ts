@@ -3,11 +3,12 @@
  * 页面只使用 worker 实测的 latency/meta 作为模型耗时，浏览器经过时间只作状态展示。
  */
 
-import { $, $$, h, clear, isObj, pick, firstObj, num, str, toBool, normalizeLabel, fmtInt, fmt4, fmtMs, fmtSec, fmtBytes, fmtDuration, parseCSV, sha256Hex, appendKv, kvFromObject, openDialog, closeDialog } from './utils';
-import type { RunFile, CsvInfo, CsvIssue, CsvStats, CsvPreviewRow, RunPhase, RunTiming, RunSummary, WorkerResponse, MetaContent } from './types';
+import { $, $$, h, s, clear, isObj, pick, firstObj, firstArray, num, str, toBool, normalizeLabel, fmtInt, fmt4, fmtMs, fmtSec, fmtBytes, fmtDuration, parseCSV, sha256Hex, appendKv, kvFromObject, openDialog, closeDialog } from './utils';
+import type { RunFile, CsvInfo, CsvIssue, CsvStats, CsvPreviewRow, RunPhase, RunTiming, RunSummary, RunHistoryItem, WorkerResponse, MetaContent } from './types';
 import { API, MAX_FILE_BYTES, POST_TIMEOUT_MS, POLL_FIRST_MS, POLL_MAX_MS, POLL_LIMIT_MS, POLL_MAX_ERRORS, RUN_KEY, STATUS_MAP, STATUS_TEXT } from './constants';
-import { state, setBusy } from './state';
+import { state, setBusy, renderState } from './state';
 import { request, asError } from './api';
+import { refreshExportButtons } from './export';
 
 /* ---------- 输入 CSV 检查 ---------- */
 
@@ -100,6 +101,8 @@ export function updateRunControls(): void {
   $('#dropzone').classList.toggle('is-disabled', r.active);
   $('#run-lock-note').hidden = !r.active;
   $<HTMLButtonElement>('#reload-all').disabled = r.active;
+  const historyBtn = $('#run-history-refresh');
+  if (historyBtn) (historyBtn as HTMLButtonElement).disabled = r.active;
   $('#analysis-busy').hidden = !r.active;
   document.body.setAttribute('data-busy', r.active ? 'true' : 'false');
 
@@ -667,6 +670,8 @@ function finishRun(phase: RunPhase, message: string, errorLog: string): void {
   setBusy(false);
   renderRunStatus();
   renderRunResult();
+  /* 运行结束后刷新历史与耗时对比（只在空闲时请求一次）。 */
+  void loadRunHistory();
 }
 
 async function loadRunArtifacts(runId: string): Promise<void> {
@@ -692,6 +697,338 @@ async function loadRunArtifacts(runId: string): Promise<void> {
     r.metaJson = null;
   }
   if (r.phase === 'success' && r.runId === runId) renderRunResult();
+}
+
+/* ---------- 运行历史（GET /api/runs） ---------- */
+
+let historyItems: RunHistoryItem[] = [];
+let historyError: string | null = null;
+let historyLoaded = false;
+
+function mapStatusKey(raw: string | null): string {
+  const key = raw ? raw.trim().toLowerCase() : '';
+  return Object.prototype.hasOwnProperty.call(STATUS_MAP, key) ? STATUS_MAP[key] : 'unknown';
+}
+
+/** 候选来源链：列表接口的 timing / summary 与 run_state 里的 summary.worker.* 都可能承载计时。 */
+function historyCandidates(item: Record<string, unknown>): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const push = (v: unknown) => { if (isObj(v)) out.push(v); };
+  push(item.timing);
+  push(item.timings);
+  push(item.metrics);
+  const summary = isObj(item.summary) ? item.summary : null;
+  if (summary) {
+    push(summary.meta_content);
+    const worker = isObj(summary.worker) ? summary.worker : null;
+    if (worker) {
+      push(worker.timing);
+      const ws = isObj(worker.summary) ? worker.summary : null;
+      if (ws) { push(ws.meta_content); push(ws); }
+      push(worker.service_startup);
+      push(worker);
+    }
+    push(summary);
+  }
+  push(item.meta);
+  push(item.meta_content);
+  push(item.worker);
+  push(item);
+  return out;
+}
+
+function parseTimeMs(value: string | null): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function normalizeHistoryItem(raw: unknown): RunHistoryItem | null {
+  if (!isObj(raw)) return null;
+  const candidates = historyCandidates(raw);
+  const statusRaw = str(pick(raw, 'status', 'state', 'phase', 'run_status'));
+  const createdAt = str(pick(raw, 'created_at', 'created', 'submitted_at', 'started_at'));
+  const summaryObj = isObj(raw.summary) ? raw.summary : null;
+  const finishedAt = str(pick(raw, 'finished_at', 'completed_at', 'ended_at', 'end_at')) ||
+    (summaryObj ? str(pick(summaryObj, 'finished_at', 'completed_at', 'ended_at')) : null);
+
+  const inferenceSec = numChain(candidates, ['inference_sec', 'inference_seconds']);
+  const rows = numChain(candidates, ['num_samples', 'n_samples', 'rows', 'n_rows', 'count', 'n']);
+  let avgMs = numChain(candidates, ['avg_inference_ms', 'mean_inference_ms', 'avg_ms', 'mean_ms']);
+  let avgMsDerived = false;
+  if (avgMs === null && inferenceSec !== null && rows) {
+    /* 仅在缺少 avg_inference_ms 时用 推理耗时 / 行数 折算，界面以「≈」标注。 */
+    avgMs = (inferenceSec * 1000) / rows;
+    avgMsDerived = true;
+  }
+
+  return {
+    runId: str(pick(raw, 'run_id', 'id', 'runId', 'run')),
+    mode: str(pick(raw, 'mode', 'run_mode')),
+    filename: str(pick(raw, 'filename', 'file_name', 'input_filename', 'input_name')) ||
+      strChain(candidates, ['input_filename', 'filename']),
+    status: mapStatusKey(statusRaw),
+    statusRaw: statusRaw,
+    createdAt: createdAt,
+    finishedAt: finishedAt,
+    timeMs: parseTimeMs(finishedAt || createdAt),
+    wallSec: numChain(candidates, ['total_wall_sec', 'wall_sec', 'elapsed_sec', 'run_sec', 'total_sec', 'duration_sec']),
+    validationSec: numChain(candidates, ['format_validation_sec', 'format_validation_seconds', 'validation_sec']),
+    inferenceSec: inferenceSec,
+    avgMs: avgMs,
+    avgMsDerived: avgMsDerived,
+    medianMs: numChain(candidates, ['median_inference_ms', 'median_ms', 'p50_ms']),
+    p95Ms: numChain(candidates, ['p95_inference_ms', 'p95_ms', 'p95']),
+    modelLoadSec: numChain(candidates, ['model_load_sec', 'load_sec', 'load_seconds']),
+    modelReused: toBool(pickChain(candidates, ['model_reused', 'reused', 'model_cached'])),
+    rows: rows,
+  };
+}
+
+function parseRunHistory(raw: unknown): RunHistoryItem[] {
+  const list = Array.isArray(raw) ? raw : (firstArray(isObj(raw) ? raw : {}, ['items', 'runs', 'data', 'records', 'results']) || []);
+  return list.map(normalizeHistoryItem).filter((x): x is RunHistoryItem => x !== null);
+}
+
+function recentSuccessful(items: RunHistoryItem[], limit: number): RunHistoryItem[] {
+  const ok = items.filter((it) => it.status === 'success');
+  /* 有时间戳时按时间倒序；全部缺失时保持接口返回顺序。 */
+  const sorted = ok.slice().sort((a, b) => {
+    if (a.timeMs === null && b.timeMs === null) return 0;
+    if (a.timeMs === null) return 1;
+    if (b.timeMs === null) return -1;
+    return b.timeMs - a.timeMs;
+  });
+  return sorted.slice(0, limit);
+}
+
+function fmtTimeText(iso: string | null): string {
+  if (!iso) return '—';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+    p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+function shortLabel(it: RunHistoryItem, index: number): string {
+  const base = it.filename || (it.runId ? it.runId.slice(-8) : '') || ('运行 ' + (index + 1));
+  return base.length > 12 ? base.slice(0, 11) + '…' : base;
+}
+
+function shortTime(it: RunHistoryItem): string {
+  if (it.timeMs === null) return it.statusRaw || '';
+  const d = new Date(it.timeMs);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+function niceMaxHistory(v: number): number {
+  if (!(v > 0)) return 1;
+  const exp = Math.pow(10, Math.floor(Math.log10(v)));
+  const f = v / exp;
+  const nice = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
+  return nice * exp;
+}
+
+function renderHistoryChart(box: HTMLElement, capEl: HTMLElement, runs: RunHistoryItem[]): void {
+  clear(box);
+  if (!runs.length) {
+    capEl.textContent = '';
+    capEl.hidden = true;
+    renderState(box, {
+      kind: 'empty', compact: true, title: '暂无可比较的成功运行',
+      message: '运行历史中没有状态为成功的记录，完成一次运行后自动比较最近 3 次的耗时。',
+    });
+    return;
+  }
+  capEl.hidden = false;
+
+  const W = 460;
+  const H = 252;
+  const yTop = 46;
+  const yBot = 170;
+  const panels: Array<{
+    title: string; x0: number; x1: number; unit: string;
+    value: (it: RunHistoryItem) => number | null;
+    fmt: (v: number) => string;
+  }> = [
+    {
+      title: '总墙钟耗时 (s)', x0: 52, x1: 212, unit: 's',
+      value: (it) => it.wallSec,
+      fmt: (v) => v.toFixed(2),
+    },
+    {
+      title: '单条耗时 (ms)', x0: 268, x1: 428, unit: 'ms',
+      value: (it) => it.avgMs,
+      fmt: (v) => v.toFixed(2),
+    },
+  ];
+
+  const svg = s('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-labelledby': 'rh-title rh-desc' });
+  svg.appendChild(s('title', { id: 'rh-title' }, '最近成功运行的耗时对比'));
+  svg.appendChild(s('desc', { id: 'rh-desc' },
+    runs.map((it, i) => shortLabel(it, i) + '：总墙钟 ' + (it.wallSec === null ? '—' : it.wallSec.toFixed(2) + ' s') +
+      '，单条 ' + (it.avgMs === null ? '—' : it.avgMs.toFixed(2) + ' ms')).join('；') + '。'));
+
+  panels.forEach((panel) => {
+    const values = runs.map(panel.value);
+    const maxVal = Math.max.apply(null, values.map((v) => (v === null ? 0 : v)));
+    const yMax = niceMaxHistory(maxVal);
+    const sy = (v: number) => yBot - (v / yMax) * (yBot - yTop);
+    const band = (panel.x1 - panel.x0) / runs.length;
+    const barW = Math.min(40, band - 16);
+
+    svg.appendChild(s('text', { class: 'svg-label', x: panel.x0, y: 20 }, panel.title));
+    for (let i = 0; i <= 2; i++) {
+      const v = (yMax / 2) * i;
+      svg.appendChild(s('line', { class: 'svg-grid', x1: panel.x0, x2: panel.x1, y1: sy(v), y2: sy(v) }));
+      svg.appendChild(s('text', { class: 'svg-axis', x: panel.x0 - 6, y: sy(v) + 4, 'text-anchor': 'end' },
+        Number.isInteger(v) ? String(v) : v.toFixed(yMax < 1 ? 2 : 1)));
+    }
+
+    runs.forEach((it, i) => {
+      const cx = panel.x0 + band * i + band / 2;
+      const value = values[i];
+      const group = s('g');
+      group.appendChild(s('title', null,
+        (it.filename || it.runId || '运行') + '：' + panel.title + ' ' +
+        (value === null ? '后端未提供' : panel.fmt(value) + ' ' + panel.unit)));
+      if (value !== null) {
+        const y = sy(value);
+        group.appendChild(s('rect', {
+          class: 'svg-bar', x: cx - barW / 2, y: y, width: barW, height: Math.max(0, yBot - y), rx: 2,
+        }));
+        group.appendChild(s('text', { class: 'svg-num', x: cx, y: y - 6, 'text-anchor': 'middle' },
+          (panel.unit === 'ms' && it.avgMsDerived ? '≈' : '') + panel.fmt(value)));
+      } else {
+        group.appendChild(s('text', { class: 'svg-axis', x: cx, y: yBot - 6, 'text-anchor': 'middle' }, '—'));
+      }
+      group.appendChild(s('text', { class: 'svg-axis', x: cx, y: yBot + 18, 'text-anchor': 'middle' }, shortLabel(it, i)));
+      group.appendChild(s('text', { class: 'svg-axis', x: cx, y: yBot + 34, 'text-anchor': 'middle' },
+        shortTime(it) + (it.modelReused === null ? '' : (it.modelReused ? ' · 复用' : ' · 重载'))));
+      svg.appendChild(group);
+    });
+
+    svg.appendChild(s('line', { class: 'svg-axis-line', x1: panel.x0, x2: panel.x1, y1: yBot, y2: yBot }));
+  });
+
+  box.appendChild(svg);
+
+  const derived = runs.some((it) => it.avgMsDerived);
+  capEl.textContent = '最近 ' + runs.length + ' 次成功运行（按完成时间倒序）。左：总墙钟耗时；右：单条耗时。' +
+    (derived ? '带「≈」的数值由 推理耗时 / 行数 折算，后端未直接提供 avg_inference_ms。' : '') +
+    '柱下为文件名、时间与模型复用情况。';
+}
+
+function statusPill(status: string, raw: string | null): HTMLElement {
+  const cls = status === 'success' ? 'pill--ok'
+    : (status === 'failed' || status === 'cancelled') ? 'pill--err'
+      : (status === 'running' || status === 'queued') ? 'pill--run' : 'pill--idle';
+  const text = STATUS_TEXT[status] || STATUS_TEXT.unknown;
+  return h('span', { class: 'pill ' + cls, title: raw ? '后端状态：' + raw : '', text: text });
+}
+
+function historyTable(items: RunHistoryItem[]): HTMLElement {
+  const wrap = h('div', { class: 'tablewrap runhistory__tablewrap' });
+  const table = h('table', { class: 'minitable runtable' });
+  table.appendChild(h('thead', null, h('tr', null,
+    h('th', { scope: 'col', text: '文件名' }),
+    h('th', { scope: 'col', text: '方式' }),
+    h('th', { scope: 'col', text: '状态' }),
+    h('th', { scope: 'col', text: '完成时间' }),
+    h('th', { scope: 'col', text: '总墙钟' }),
+    h('th', { scope: 'col', text: '推理耗时' }),
+    h('th', { scope: 'col', text: '单条耗时' }),
+    h('th', { scope: 'col', text: '模型复用' }))));
+  const tb = h('tbody');
+  items.forEach((it) => {
+    const modeText = it.mode === 'sample' ? '样例演练' : it.mode === 'formal' ? '正式运行' : (it.mode || '—');
+    const timeText = it.finishedAt ? fmtTimeText(it.finishedAt) : (it.createdAt ? fmtTimeText(it.createdAt) + '（创建）' : '—');
+    tb.appendChild(h('tr', null,
+      h('th', { scope: 'row', class: 'is-mono', title: it.runId || '', text: it.filename || it.runId || '—' }),
+      h('td', { class: 'is-text', text: modeText }),
+      h('td', { class: 'is-text' }, statusPill(it.status, it.statusRaw)),
+      h('td', { class: 'is-text', text: timeText }),
+      h('td', { text: it.wallSec === null ? '—' : fmtSec(it.wallSec) }),
+      h('td', { text: it.inferenceSec === null ? '—' : fmtSec(it.inferenceSec) }),
+      h('td', { text: it.avgMs === null ? '—' : (it.avgMsDerived ? '≈ ' : '') + fmtMs(it.avgMs) + ' ms' }),
+      h('td', { class: 'is-text' }, it.modelReused === null
+        ? h('span', { class: 'muted', text: '—' })
+        : h('span', { class: 'chip ' + (it.modelReused ? 'chip--ok' : 'chip--muted'), text: it.modelReused ? '复用' : '重新加载' }))));
+  });
+  table.appendChild(tb);
+  wrap.appendChild(table);
+  return wrap;
+}
+
+export function renderRunHistory(): void {
+  const stateBox = $('#run-history-state');
+  const body = $('#run-history-body');
+  const tableBox = $('#run-history-table');
+  const chartBox = $('#chart-runhistory');
+  const capEl = $('#cap-runhistory');
+  if (!stateBox || !body || !tableBox || !chartBox || !capEl) return;
+
+  clear(stateBox);
+  clear(tableBox);
+
+  if (!historyLoaded) {
+    body.hidden = true;
+    renderState(stateBox, { kind: 'loading', compact: true });
+    refreshExportButtons();
+    return;
+  }
+
+  if (historyError) {
+    body.hidden = true;
+    capEl.textContent = '';
+    capEl.hidden = true;
+    clear(chartBox);
+    renderState(stateBox, {
+      kind: 'error', compact: true, title: '运行历史不可用', message: historyError, retry: loadRunHistory,
+    });
+    refreshExportButtons();
+    return;
+  }
+
+  if (!historyItems.length) {
+    body.hidden = true;
+    capEl.textContent = '';
+    capEl.hidden = true;
+    clear(chartBox);
+    renderState(stateBox, {
+      kind: 'empty', compact: true, title: '暂无运行记录',
+      message: '完成一次运行后，这里会列出历史记录，并比较最近 3 次成功运行的总耗时与单条耗时。',
+    });
+    refreshExportButtons();
+    return;
+  }
+
+  body.hidden = false;
+  tableBox.appendChild(historyTable(historyItems));
+  renderHistoryChart(chartBox, capEl, recentSuccessful(historyItems, 3));
+  refreshExportButtons();
+}
+
+/** 读取 GET /api/runs；接口缺失或字段缺失都按空状态处理，不影响运行面板。 */
+export async function loadRunHistory(): Promise<void> {
+  historyLoaded = false;
+  renderRunHistory();
+  try {
+    const data = await request(API.runs, { timeout: 15000 });
+    historyItems = parseRunHistory(data);
+    historyError = null;
+  } catch (err) {
+    const e = asError(err);
+    historyItems = [];
+    historyError = (e.status === 404 || e.status === 405)
+      ? '本机服务尚未提供运行历史列表（GET /api/runs 返回 HTTP ' + e.status + '）。'
+      : '读取运行历史失败：' + e.message;
+  }
+  historyLoaded = true;
+  renderRunHistory();
 }
 
 /* ---------- 文件选择 ---------- */
@@ -780,4 +1117,7 @@ export function bindRunEvents(): void {
   });
 
   $('#run-start').addEventListener('click', () => void startRun());
+
+  const historyBtn = $('#run-history-refresh');
+  if (historyBtn) historyBtn.addEventListener('click', () => { if (!state.run.active) void loadRunHistory(); });
 }

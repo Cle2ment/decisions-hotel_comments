@@ -794,7 +794,7 @@ tr.row--wrong .conf__fill { background: var(--err); }
   gap: var(--sp-3);
 }
 
-.chart { min-height: 120px; }
+.chart { min-height: 120px; position: relative; }
 .chart svg { width: 100%; height: auto; display: block; }
 
 .chart-card__cap {
@@ -1316,13 +1316,138 @@ tr.row--wrong .conf__fill { background: var(--err); }
   font-variant-numeric: tabular-nums;
 }
 
+/* --------------------------------------------------------------- 图表增强：联动、悬停、图例 */
+
+.chart-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+
+/* 悬停读数（风险—覆盖曲线） */
+.chart-tip {
+  position: absolute;
+  z-index: 5;
+  pointer-events: none;
+  min-width: 150px;
+  max-width: 260px;
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-overlay);
+  font-size: var(--text-micro);
+  line-height: 1.55;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.chart-tip__title { font-weight: 600; color: var(--ink); }
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-4);
+  margin-top: var(--sp-2);
+  font-size: var(--text-micro);
+  color: var(--ink-2);
+}
+.chart-legend__item { display: inline-flex; align-items: center; gap: 0.4em; }
+.chart-legend__swatch { width: 10px; height: 10px; border-radius: 2px; background: var(--accent); }
+.swatch--fn { background: var(--neg); }
+.swatch--fp { background: var(--err); }
+.swatch--over { background: var(--err); }
+.swatch--under { background: var(--accent); }
+
+/* SVG：新增图元 */
+.svg-area { fill: var(--accent); fill-opacity: 0.09; stroke: none; }
+.svg-baseline { stroke: var(--ink-3); stroke-width: 1.2; stroke-dasharray: 5 4; }
+.svg-guide { stroke: var(--ink-3); stroke-width: 1; stroke-dasharray: 3 3; }
+.svg-gap { stroke: var(--ink-3); stroke-width: 1; stroke-opacity: 0.55; }
+.svg-dot--focus { fill: var(--surface); stroke: var(--accent); stroke-width: 2; }
+.svg-hit-area { cursor: crosshair; }
+.svg-bar--over { fill: var(--err); }
+.svg-bar--under { fill: var(--accent); }
+.svg-bar--even { fill: var(--line-strong); }
+.svg-bar--fn { fill: var(--neg); }
+.svg-bar--fp { fill: var(--err); }
+.svg-bar--err { fill: var(--err); }
+.svg-bar--track { fill: var(--surface-2); }
+
+/* 可点击的图表元素：悬停、键盘焦点与当前选中 */
+.chart-hit { cursor: pointer; }
+.chart-hit:focus { outline: none; }
+.chart-hit:hover > rect,
+.chart-hit:focus-visible > rect,
+.chart-hit.is-active > rect {
+  stroke: var(--ink);
+  stroke-width: 1.5;
+  stroke-opacity: 1;
+}
+.chart-hit:hover > .svg-cell,
+.chart-hit:focus-visible > .svg-cell,
+.chart-hit.is-active > .svg-cell {
+  stroke-opacity: 1;
+  stroke-width: 2.5;
+}
+.chart-hit.is-active > .svg-bar--track { fill: var(--accent-soft); }
+
+/* 预测明细：图表联动筛选条 */
+.linkbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  margin-bottom: clamp(14px, 1.4vw, 20px);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+}
+.linkbar__tag {
+  font-size: var(--text-micro);
+  letter-spacing: 0.08em;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--surface);
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  padding: 0.05em 0.6em;
+}
+.linkbar__text { flex: 1 1 auto; min-width: 0; color: var(--ink); }
+
+/* --------------------------------------------------------------- 运行历史 */
+
+.runhistory { margin-top: clamp(14px, 1.4vw, 22px); }
+.runhistory__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+}
+.runhistory__actions { display: flex; gap: var(--sp-2); }
+.runhistory__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: clamp(14px, 1.4vw, 22px);
+  align-items: start;
+  margin-top: var(--sp-4);
+}
+.runhistory__chart { margin: 0; display: flex; flex-direction: column; gap: var(--sp-3); }
+.runhistory__tablewrap { overflow-x: auto; }
+.runtable { min-width: 640px; }
+.runtable th.is-mono { font-family: var(--font-mono); }
+.runtable td.is-text { font-family: var(--font-sans); text-align: left; }
+
 /* --------------------------------------------------------------- 响应式 */
 
 @media (max-width: 1180px) {
   .chart-card { grid-column: span 6; }
-  .chart-card:last-child { grid-column: span 12; }
   .pk-step, .pk-step + .pk-step, .pk-status { grid-column: span 12; }
   .prov-card { grid-column: span 6; }
+  .runhistory__grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 1080px) {
@@ -1366,7 +1491,29 @@ tr.row--wrong .conf__fill { background: var(--err); }
 }
 
 @media print {
-  .sectionnav, .toolbar, .pager, .statusbox, .dropzone, .modes, .btn { display: none !important; }
-  body { background: #fff; }
-  .section { break-inside: avoid; padding-block: var(--sp-6); }
+  @page { margin: 14mm; }
+
+  .sectionnav, .toolbar, .pager, .statusbox, .dropzone, .modes, .btn,
+  .chart-tip, .busy-note, .locknote, .datatable:not([open]) { display: none !important; }
+
+  body {
+    background: #fff;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* 章节可跨页，卡片与图表不拆开 */
+  .section { break-inside: auto; padding-block: var(--sp-5); border-bottom: 0; }
+  .card, figure, .metric, .chart-card { break-inside: avoid; }
+
+  .chartgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .chart-card { grid-column: span 1; }
+  .runhistory__grid { grid-template-columns: minmax(0, 1fr); }
+
+  .tablewrap, .runhistory__tablewrap, .slices__table { overflow: visible; }
+  .dtable { min-width: 0; font-size: var(--text-micro); }
+  .dtable tbody .c-id { position: static; }
+
+  a { color: inherit; text-decoration: none; }
+  .footer { background: #fff; }
 }
