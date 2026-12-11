@@ -1,0 +1,16 @@
+{
+  "name": "hotel-review-viz",
+  "version": "0.1.0",
+  "private": true,
+  "description": "酒店评论情感判断 · 结果与诊断工作台前端。TypeScript 源码经 esbuild 打包为 static/app.js，正式运行时只使用预构建产物，不执行 npm。",
+  "scripts": {
+    "build": "esbuild src/main.ts --bundle --format=iife --target=es2020 --outfile=static/app.js --banner:js=\"/*! 本文件由 esbuild 从 visualization/src 构建，请勿手工编辑；在 visualization/ 下运行 npm run build 重新生成。 */\"",
+    "typecheck": "tsc --noEmit",
+    "check": "esbuild src/selfcheck.ts --bundle --platform=node --format=cjs --outfile=node_modules/.tmp-selfcheck.cjs --log-level=warning && node node_modules/.tmp-selfcheck.cjs",
+    "watch": "esbuild src/main.ts --bundle --format=iife --target=es2020 --outfile=static/app.js --banner:js=\"/*! 本文件由 esbuild 从 visualization/src 构建，请勿手工编辑；在 visualization/ 下运行 npm run build 重新生成。 */\" --watch"
+  },
+  "devDependencies": {
+    "esbuild": "^0.27.2",
+    "typescript": "^5.9.3"
+  }
+}
