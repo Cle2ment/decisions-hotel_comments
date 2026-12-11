@@ -7,6 +7,11 @@
   模块的预加载扩展，不实现第二套推理；
 - 启动时 ``load_run`` + ``warmup_agent`` 各一次，服务启动的模型加载/预热
   耗时记录在 /info 与每次运行写出的 meta（``service_warmup_sec`` 等）；
+- 可选路线A加速（``cuda_graph=True``，默认关闭）：启动时（load_head +
+  model.eval + 预热之后）构建 ``cuda_graph.CudaGraphRunner`` 并一次性捕获
+  N=2 长度桶，捕获耗时单列 ``cuda_graph_capture_sec``；捕获失败整体回退
+  eager（accel_mode/fallback_reason 记录在 /info、meta 与 run_meta），
+  服务不因此降级；
 - POST /predict（body: ``{filename, content, mode}``，mode=sample/formal）：
   每次运行创建 ``artifacts/ui_runs/<run_id>/``，保存输入副本与 SHA-256，
   调用 ``predict_csv``（预加载复用）生成与单次 CLI 完全同格式的输出 CSV
@@ -45,6 +50,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 
+from cuda_graph import CudaGraphRunner
 from modeling import snapshot_dir
 from predict import (
     enable_offline,
@@ -148,6 +154,7 @@ class InferenceService:
         batch_size: int = 1,
         tf32: bool = False,
         warmup: bool = True,
+        cuda_graph: bool = False,
         runs_root: str | Path | None = None,
         loader: Loader | None = None,
         warmer: Warmer | None = None,
@@ -161,6 +168,7 @@ class InferenceService:
         self.batch_size = batch_size
         self.tf32 = tf32
         self.warmup = warmup
+        self.cuda_graph = cuda_graph
         self.runs_root = Path(runs_root) if runs_root is not None else DEFAULT_RUNS_ROOT
         self._loader = loader
         self._warmer = warmer
@@ -173,6 +181,7 @@ class InferenceService:
         self.agent: Any = None
         self.run_config: dict[str, Any] = {}
         self.temperature: float | None = None
+        self.graph_runner: CudaGraphRunner | None = None
         self._startup_load_seconds = 0.0
         self.timings: dict[str, float] = {}
         self.runs_completed = 0
@@ -201,6 +210,29 @@ class InferenceService:
             warmup_seconds = (
                 warmer(agent, run_config, temperature) if self.warmup else 0.0
             )
+            # 路线A（可选）：load_head + model.eval + 预热完成后一次性捕获，
+            # 捕获耗时单列；失败由 runner 内部回退 eager，服务照常就绪。
+            graph_capture_sec = 0.0
+            if self.cuda_graph:
+                t_capture = time.perf_counter()
+                try:
+                    runner = CudaGraphRunner(
+                        agent.model,
+                        agent.tok,
+                        agent.device,
+                        max_len=int(run_config["max_len"]),
+                        head_max_len=int(run_config["head_max_len"]),
+                    )
+                    runner.capture()
+                    self.graph_runner = runner
+                except Exception as exc:  # noqa: BLE001 — 加速失败保持 eager
+                    print(
+                        f"CUDA Graph 初始化失败（保持 eager）: "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                graph_capture_sec = time.perf_counter() - t_capture
             self.agent = agent
             self.run_config = run_config
             self.temperature = float(temperature)
@@ -210,11 +242,18 @@ class InferenceService:
                 "warmup_sec": round(float(warmup_seconds), 4),
                 "startup_total_sec": round(time.perf_counter() - t0, 4),
             }
+            if self.cuda_graph:
+                self.timings["cuda_graph_capture_sec"] = round(graph_capture_sec, 4)
             self.ready = True
+            accel_note = (
+                f", cuda_graph={self.graph_runner.accel_mode}"
+                if self.graph_runner is not None
+                else ""
+            )
             print(
                 f"推理服务就绪: http://{SERVICE_HOST}:{SERVICE_PORT} "
                 f"(加载 {self.timings['model_load_sec']}s, "
-                f"预热 {self.timings['warmup_sec']}s)",
+                f"预热 {self.timings['warmup_sec']}s{accel_note})",
                 file=sys.stderr,
                 flush=True,
             )
@@ -288,6 +327,7 @@ class InferenceService:
                 preloaded_run_config=self.run_config,
                 preloaded_temperature=self.temperature,
                 preloaded_load_seconds=self._startup_load_seconds,
+                graph_runner=self.graph_runner,
             )
         except Exception as exc:  # noqa: BLE001 - 统一映射为可诊断 4xx/5xx
             error = {"type": type(exc).__name__, "message": str(exc)}
@@ -301,6 +341,20 @@ class InferenceService:
             paths["csv"] = str(Path(summary["output"]))
             paths["meta"] = str(Path(summary["meta"]))
             paths["run_meta"] = str(Path(summary["meta"]).with_name("run_meta.json"))
+        service_startup: dict[str, Any] = {
+            "started_at_utc": datetime.fromtimestamp(self.started_at, UTC).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "model_load_sec": self.timings.get("model_load_sec"),
+            "warmup_sec": self.timings.get("warmup_sec"),
+            "startup_total_sec": self.timings.get("startup_total_sec"),
+        }
+        if self.graph_runner is not None:
+            # 路线A启用时追加：加速模式与启动捕获耗时（单列）
+            service_startup["accel_mode"] = self.graph_runner.accel_mode
+            service_startup["cuda_graph_capture_sec"] = self.timings.get(
+                "cuda_graph_capture_sec"
+            )
         run_record: dict[str, Any] = {
             "run_id": run_id,
             "mode": request.mode,
@@ -323,14 +377,7 @@ class InferenceService:
                 "total_wall_sec": round(total_wall_sec, 4),
             },
             "model_reused": True,
-            "service_startup": {
-                "started_at_utc": datetime.fromtimestamp(self.started_at, UTC).strftime(
-                    "%Y-%m-%dT%H:%M:%SZ"
-                ),
-                "model_load_sec": self.timings.get("model_load_sec"),
-                "warmup_sec": self.timings.get("warmup_sec"),
-                "startup_total_sec": self.timings.get("startup_total_sec"),
-            },
+            "service_startup": service_startup,
             "error": error,
         }
         try:
@@ -365,6 +412,8 @@ class InferenceService:
                 "service_startup_sec": self.timings.get("startup_total_sec"),
             }
         )
+        if self.graph_runner is not None:
+            meta["accel_mode"] = self.graph_runner.accel_mode
         _write_json(Path(summary["meta"]), meta)  # 保留原 7 键并追加服务字段
         summary["meta_content"] = meta
         summary["mode"] = request.mode
@@ -400,11 +449,16 @@ def create_app(
     batch_size: int = 1,
     tf32: bool = False,
     warmup: bool = True,
+    cuda_graph: bool = False,
     runs_root: str | Path | None = None,
     loader: Loader | None = None,
     warmer: Warmer | None = None,
 ) -> FastAPI:
-    """构建常驻推理服务 app：模型加载/预热发生在 lifespan 启动阶段。"""
+    """构建常驻推理服务 app：模型加载/预热发生在 lifespan 启动阶段。
+
+    ``cuda_graph=True``（路线A，默认关闭）在启动预热完成后捕获 N=2 长度桶
+    的 CUDA Graph；失败整体回退 eager，见 ``cuda_graph.CudaGraphRunner``。
+    """
     root = Path(repo_root) if repo_root is not None else _REPO_ROOT
     resolved_run_dir = Path(run_dir) if run_dir is not None else DEFAULT_RUN_DIR
     if model_dir is not None:
@@ -421,6 +475,7 @@ def create_app(
         batch_size=batch_size,
         tf32=tf32,
         warmup=warmup,
+        cuda_graph=cuda_graph,
         runs_root=runs_root,
         loader=loader,
         warmer=warmer,
@@ -464,7 +519,7 @@ def create_app(
     @app.get("/info")
     def info() -> dict[str, Any]:
         cfg = service.run_config
-        return {
+        payload: dict[str, Any] = {
             "service": "inference",
             "host": SERVICE_HOST,
             "port": SERVICE_PORT,
@@ -477,6 +532,12 @@ def create_app(
             "batch_size": service.batch_size,
             "tf32": service.tf32,
             "warmup_at_startup": service.warmup,
+            "cuda_graph_enabled": service.cuda_graph,
+            "accel_mode": (
+                service.graph_runner.accel_mode
+                if service.graph_runner is not None
+                else "eager"
+            ),
             "temperature": service.temperature,
             "inference_option_order": cfg.get("inference_option_order", "current"),
             "decision_threshold": cfg.get("decision_threshold", 0.5),
@@ -491,6 +552,9 @@ def create_app(
             "runs_failed": service.runs_failed,
             "startup_error": service.startup_error,
         }
+        if service.graph_runner is not None:
+            payload["cuda_graph"] = service.graph_runner.status()
+        return payload
 
     @app.post("/predict", response_model=PredictResponse)
     def predict(request: PredictRequest) -> dict[str, Any]:
@@ -522,6 +586,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-warmup", action="store_true", help="跳过启动预热（默认预热）"
     )
+    parser.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="启用路线A：启动时按 N=2 长度桶捕获 CUDA Graph（默认 eager）",
+    )
     parser.add_argument("--runs-root", default=str(DEFAULT_RUNS_ROOT))
     args = parser.parse_args(argv)
 
@@ -538,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         tf32=args.tf32,
         warmup=not args.no_warmup,
+        cuda_graph=args.cuda_graph,
         runs_root=args.runs_root,
     )
     print(
