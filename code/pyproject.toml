@@ -13,6 +13,10 @@ dependencies = [
     "scikit-learn",
     "joblib",
     "matplotlib",
+    # 常驻推理服务（src/inference_service.py）：FastAPI + ASGI 服务器，
+    # 仅监听 127.0.0.1:8766（docs/VISUALIZATION_PROTOCOL.md）
+    "fastapi",
+    "uvicorn",
 ]
 
 [dependency-groups]

@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>酒店评论情感判断 · 结果与诊断工作台</title>
+  <meta name="description" content="中文酒店评论情感二分类的结果分析、错误诊断与离线预测运行面板。页面所有数值均来自本地 API。">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231C4E80'/%3E%3Cpath d='M8 21h16M8 16h10M8 11h13' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <header class="masthead">
+    <div class="shell masthead__grid">
+      <div class="masthead__title">
+        <h1>酒店评论情感判断 · 结果与诊断工作台</h1>
+        <p class="lede" id="lede">正在读取数据说明…</p>
+        <div class="ruler" aria-hidden="true"></div>
+      </div>
+      <aside class="statusbox" aria-labelledby="statusbox-title">
+        <h2 class="statusbox__title" id="statusbox-title">数据状态</h2>
+        <ul class="statuslist" id="status-list">
+          <li class="statuslist__item" data-endpoint="overview"><span class="statuslist__name">概览</span><span class="statuslist__state">加载中</span></li>
+          <li class="statuslist__item" data-endpoint="predictions"><span class="statuslist__name">预测明细</span><span class="statuslist__state">加载中</span></li>
+          <li class="statuslist__item" data-endpoint="analysis"><span class="statuslist__name">分析图表</span><span class="statuslist__state">加载中</span></li>
+          <li class="statuslist__item" data-endpoint="provenance"><span class="statuslist__name">数据血缘</span><span class="statuslist__state">加载中</span></li>
+        </ul>
+        <div class="statusbox__actions">
+          <button type="button" class="btn btn--ghost btn--sm" id="reload-all">重新加载</button>
+          <button type="button" class="btn btn--ghost btn--sm" id="print-page">打印 / PDF</button>
+          <span class="statusbox__time" id="loaded-at">尚未加载</span>
+        </div>
+      </aside>
+    </div>
+  </header>
+
+  <nav class="sectionnav" aria-label="章节导航">
+    <div class="shell sectionnav__inner">
+      <a class="sectionnav__link" href="#overview">核心指标</a>
+      <a class="sectionnav__link" href="#predictions">预测明细</a>
+      <a class="sectionnav__link" href="#analysis">诊断图表</a>
+      <a class="sectionnav__link" href="#ood">域外诊断</a>
+      <a class="sectionnav__link" href="#pk">PK 运行</a>
+      <a class="sectionnav__link" href="#provenance">数据血缘</a>
+    </div>
+  </nav>
+
+  <main id="main">
+
+    <!-- 01 核心指标 -->
+    <section class="section" id="overview" aria-labelledby="h-overview">
+      <header class="section__head">
+        <h2 id="h-overview">核心指标</h2>
+        <p class="section__desc">主结果使用内部留出集。数值由后端评测产物返回，页面只做格式化展示。</p>
+      </header>
+
+      <div id="overview-state"></div>
+      <div class="metrics" id="metrics-grid" hidden></div>
+
+      <div class="card dataset" id="dataset-card" hidden>
+        <h3 class="card__title">数据说明</h3>
+        <div id="dataset-note"></div>
+      </div>
+    </section>
+
+    <!-- 02 预测明细 -->
+    <section class="section" id="predictions" aria-labelledby="h-predictions">
+      <header class="section__head">
+        <h2 id="h-predictions">预测明细</h2>
+        <p class="section__desc">逐条预测、置信度与耗时。筛选、搜索与排序在浏览器内完成；点击任意行查看完整评论与错误信息。</p>
+      </header>
+
+      <form class="toolbar card" id="pred-filters" role="search" aria-label="预测明细筛选" novalidate>
+        <div class="field field--search">
+          <label for="f-q">搜索评论或 ID</label>
+          <input type="search" id="f-q" name="q" placeholder="例如：早餐 / 空调 / validation-0001" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="f-label">真实标签</label>
+          <select id="f-label" name="label">
+            <option value="all">全部</option>
+            <option value="0">负向 (0)</option>
+            <option value="1">正向 (1)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-pred">预测标签</label>
+          <select id="f-pred" name="pred">
+            <option value="all">全部</option>
+            <option value="0">负向 (0)</option>
+            <option value="1">正向 (1)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-correct">正误</label>
+          <select id="f-correct" name="correct">
+            <option value="all">全部</option>
+            <option value="correct">正确</option>
+            <option value="wrong">错误</option>
+            <option value="unknown">未标注</option>
+          </select>
+        </div>
+        <div class="field" id="field-slice" hidden>
+          <label for="f-slice">语言切片</label>
+          <select id="f-slice" name="slice">
+            <option value="all">全部</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-sort">排序</label>
+          <select id="f-sort" name="sort">
+            <option value="conf_desc">置信度 高 → 低</option>
+            <option value="conf_asc">置信度 低 → 高</option>
+            <option value="latency_desc">延迟 高 → 低</option>
+            <option value="latency_asc">延迟 低 → 高</option>
+            <option value="error_first">错误优先（高置信错误在前）</option>
+            <option value="index">原始顺序</option>
+          </select>
+        </div>
+        <div class="field field--narrow">
+          <label for="f-size">每页</label>
+          <select id="f-size" name="size">
+            <option value="20">20</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+        </div>
+        <div class="field field--actions">
+          <button type="button" class="btn btn--ghost btn--sm" id="f-reset">重置筛选</button>
+          <button type="button" class="btn btn--quiet btn--sm" id="f-errors">只看高置信错误</button>
+        </div>
+      </form>
+
+      <div class="linkbar" id="pred-linkbar" role="status" aria-live="polite" tabindex="-1" hidden></div>
+
+      <div id="pred-state"></div>
+
+      <div class="tablewrap" id="pred-tablewrap" tabindex="0" role="region" aria-label="预测明细表，可横向滚动" hidden>
+        <table class="dtable" id="pred-table">
+          <caption class="visually-hidden">逐条预测明细。激活 ID 按钮或点击行可查看完整评论、概率、延迟与错误信息。</caption>
+          <thead>
+            <tr>
+              <th scope="col" class="c-id">ID</th>
+              <th scope="col" class="c-review">评论</th>
+              <th scope="col" class="c-label">真实</th>
+              <th scope="col" class="c-pred">预测</th>
+              <th scope="col" class="c-conf">置信度</th>
+              <th scope="col" class="c-lat">延迟 (ms)</th>
+              <th scope="col" class="c-res">结果</th>
+            </tr>
+          </thead>
+          <tbody id="pred-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="pager" id="pred-pager" hidden>
+        <p class="pager__info" id="pred-count" role="status" aria-live="polite"></p>
+        <div class="pager__buttons">
+          <button type="button" class="btn btn--ghost btn--sm" id="pred-prev">上一页</button>
+          <span class="pager__page" id="pred-page">1 / 1</span>
+          <button type="button" class="btn btn--ghost btn--sm" id="pred-next">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 诊断图表 -->
+    <section class="section" id="analysis" aria-labelledby="h-analysis">
+      <header class="section__head">
+        <h2 id="h-analysis">诊断图表</h2>
+        <p class="section__desc">混淆矩阵、可靠性图与风险—覆盖曲线由后端分析结果绘制；FN/FP 分布、语言机制分组与长度分箱由预测明细计算。图表只读，界面不提供任何阈值或调参控件；点击图表元素可把对应筛选应用到预测明细表，每张图可导出 2x PNG。</p>
+      </header>
+
+      <p class="busy-note" id="analysis-busy" hidden>运行进行中，图表暂停渲染；本次运行结束后自动显示。</p>
+
+      <div class="chartgrid" id="chartgrid">
+        <figure class="card chart-card" id="fig-confusion">
+          <div class="chart-card__head">
+            <h3 class="card__title">混淆矩阵</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="confusion-matrix" hidden>导出 PNG</button>
+          </div>
+          <div class="chart" id="chart-confusion"></div>
+          <figcaption class="chart-card__cap" id="cap-confusion"></figcaption>
+          <details class="datatable">
+            <summary>查看数据表</summary>
+            <div id="table-confusion"></div>
+          </details>
+        </figure>
+
+        <figure class="card chart-card" id="fig-reliability">
+          <div class="chart-card__head">
+            <h3 class="card__title">可靠性图</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="reliability" hidden>导出 PNG</button>
+          </div>
+          <div class="chart" id="chart-reliability"></div>
+          <figcaption class="chart-card__cap" id="cap-reliability"></figcaption>
+          <details class="datatable">
+            <summary>查看数据表</summary>
+            <div id="table-reliability"></div>
+          </details>
+        </figure>
+
+        <figure class="card chart-card" id="fig-risk">
+          <div class="chart-card__head">
+            <h3 class="card__title">风险—覆盖曲线</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="risk-coverage" hidden>导出 PNG</button>
+          </div>
+          <div class="chart" id="chart-risk"></div>
+          <figcaption class="chart-card__cap" id="cap-risk"></figcaption>
+          <details class="datatable">
+            <summary>查看数据表</summary>
+            <div id="table-risk"></div>
+          </details>
+        </figure>
+
+        <figure class="card chart-card" id="fig-errhist">
+          <div class="chart-card__head">
+            <h3 class="card__title">FN / FP 置信度分布</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="fn-fp-confidence" hidden>导出 PNG</button>
+          </div>
+          <div class="chart" id="chart-errhist"></div>
+          <figcaption class="chart-card__cap" id="cap-errhist"></figcaption>
+          <details class="datatable">
+            <summary>查看数据表</summary>
+            <div id="table-errhist"></div>
+          </details>
+        </figure>
+
+        <figure class="card chart-card" id="fig-mech">
+          <div class="chart-card__head">
+            <h3 class="card__title">语言机制分组错误</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="mechanism-groups" hidden>导出 PNG</button>
+          </div>
+          <div class="chart" id="chart-mech"></div>
+          <figcaption class="chart-card__cap" id="cap-mech"></figcaption>
+          <details class="datatable">
+            <summary>查看数据表</summary>
+            <div id="table-mech"></div>
+          </details>
+        </figure>
+
+        <figure class="card chart-card" id="fig-length">
+          <div class="chart-card__head">
+            <h3 class="card__title">评论长度分箱错误率</h3>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="length-bins" hidden>导出 PNG</button>
+          </div>
+          <div class="chart" id="chart-length"></div>
+          <figcaption class="chart-card__cap" id="cap-length"></figcaption>
+          <details class="datatable">
+            <summary>查看数据表</summary>
+            <div id="table-length"></div>
+          </details>
+        </figure>
+      </div>
+
+      <div class="card slices" id="slices-card">
+        <h3 class="card__title">语言现象切片</h3>
+        <p class="card__hint" id="slices-note"></p>
+        <div id="slices-body"></div>
+      </div>
+    </section>
+
+    <!-- 04 域外诊断 -->
+    <section class="section section--ood" id="ood" aria-labelledby="h-ood">
+      <header class="section__head">
+        <h2 id="h-ood">域外诊断</h2>
+        <p class="section__desc">独立于主结果的诊断区。这里的数据不参与主指标、模型选择或任何阈值判断。</p>
+      </header>
+
+      <p class="ood-disclaimer">仅作诊断：MAiDE 与官方样例来自不同来源与标签口径，不能与内部留出集结果混排比较，也不用于调整模型。</p>
+
+      <div id="ood-state"></div>
+      <div class="oodgrid" id="ood-body" hidden></div>
+    </section>
+
+    <!-- 05 PK 运行 -->
+    <section class="section" id="pk" aria-labelledby="h-pk">
+      <header class="section__head">
+        <h2 id="h-pk">PK 运行面板</h2>
+        <p class="section__desc">上传输入 CSV，由本机常驻推理服务完成离线预测。同一时间只允许一个任务，运行期间不可重复启动。</p>
+      </header>
+
+      <div class="pkgrid">
+        <div class="card pk-step">
+          <h3 class="card__title"><span class="stepnum">1</span>选择输入 CSV</h3>
+          <div class="dropzone" id="dropzone">
+            <p class="dropzone__lead">把 CSV 拖到这里，或</p>
+            <button type="button" class="btn btn--ghost" id="pick-file">选择文件</button>
+            <input type="file" id="file-input" accept=".csv,text/csv" hidden>
+            <p class="hint" id="dropzone-hint">UTF-8 编码，固定两列 <code>id,review</code>；<code>id</code> 唯一，<code>review</code> 为评论文本。文件在浏览器内读取后以 JSON 提交给本机服务，原文件不会被覆盖。</p>
+          </div>
+          <div class="filecard" id="file-card" hidden></div>
+        </div>
+
+        <div class="card pk-step">
+          <h3 class="card__title"><span class="stepnum">2</span>选择运行方式</h3>
+          <fieldset class="modes" id="mode-fieldset">
+            <legend class="visually-hidden">运行方式</legend>
+            <label class="mode">
+              <input type="radio" name="mode" value="sample" id="mode-sample" checked>
+              <span class="mode__body">
+                <strong>样例演练</strong>
+                <em>用于验证界面、格式与稳定性，不代表正式成绩。样例输入见仓库 <code>data/sample_input.csv</code>。</em>
+              </span>
+            </label>
+            <label class="mode">
+              <input type="radio" name="mode" value="formal" id="mode-formal">
+              <span class="mode__body">
+                <strong>正式运行</strong>
+                <em>正式评测输入。启动前需要二次确认，确认后才会提交。</em>
+              </span>
+            </label>
+          </fieldset>
+
+          <h3 class="card__title"><span class="stepnum">3</span>启动</h3>
+          <button type="button" class="btn btn--primary" id="run-start" disabled aria-describedby="run-hint">开始演练运行</button>
+          <p class="hint" id="run-hint">先选择输入文件，再启动运行。</p>
+          <p class="locknote" id="run-lock-note" hidden>任务进行中：启动按钮、文件选择与运行方式已锁定，避免重复启动。</p>
+        </div>
+
+        <div class="card pk-status" id="run-status-card">
+          <h3 class="card__title">运行状态</h3>
+          <div class="runstatus" id="run-status" aria-live="polite"></div>
+          <div class="runresult" id="run-result"></div>
+        </div>
+      </div>
+
+      <div class="card runhistory" id="run-history-card">
+        <div class="runhistory__head">
+          <h3 class="card__title">运行历史与耗时对比</h3>
+          <div class="runhistory__actions">
+            <button type="button" class="btn btn--ghost btn--sm" id="run-history-refresh">刷新</button>
+            <button type="button" class="btn btn--ghost btn--sm chart-export" data-slug="run-history" hidden>导出 PNG</button>
+          </div>
+        </div>
+        <p class="card__hint">数据来自 <code>GET /api/runs</code>；后端未提供的字段显示为「—」，不做推算。运行结束后自动刷新。</p>
+        <div id="run-history-state"></div>
+        <div class="runhistory__grid" id="run-history-body" hidden>
+          <div id="run-history-table"></div>
+          <figure class="runhistory__chart">
+            <div class="chart" id="chart-runhistory"></div>
+            <figcaption class="chart-card__cap" id="cap-runhistory" hidden></figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- 06 数据与实验血缘 -->
+    <section class="section" id="provenance" aria-labelledby="h-provenance">
+      <header class="section__head">
+        <h2 id="h-provenance">数据与实验血缘</h2>
+        <p class="section__desc">模型 revision、编码器冻结状态、数据哈希、运行配置与实验决策记录。</p>
+      </header>
+
+      <div id="prov-state"></div>
+      <div class="provgrid" id="prov-body" hidden></div>
+      <details class="rawjson" id="prov-raw" hidden>
+        <summary>查看后端返回的原始字段</summary>
+        <div id="prov-raw-body"></div>
+      </details>
+    </section>
+
+  </main>
+
+  <footer class="footer">
+    <div class="shell footer__inner">
+      <p class="footer__note">本页所有数值均由本机 API 返回（<code>/api/overview</code>、<code>/api/predictions</code>、<code>/api/analysis</code>、<code>/api/provenance</code>、<code>/api/runs</code>），页面不内置任何指标或示例数据；缺失字段一律显示为「—」或明确的空状态。</p>
+      <details class="assumptions">
+        <summary>界面与后端的字段约定</summary>
+        <ul>
+          <li><code>GET /api/overview</code>：<code>{metrics, meta, notes}</code>，也接受扁平指标对象（字段名与评测产物 <code>metrics.json</code> 一致）。</li>
+          <li><code>GET /api/predictions</code>：<code>{items, total}</code> 或数组；行字段 <code>id, review, label, prediction, prob_positive, confidence, correct, latency_ms</code>（缺失字段按别名回退）。支持 <code>limit</code> / <code>offset</code> 分页提示；筛选、搜索与排序在浏览器内完成。</li>
+          <li><code>GET /api/analysis</code>：<code>confusion_matrix</code>、<code>reliability</code>、<code>risk_coverage</code>、<code>slices</code>、<code>ood</code>，各自缺失时显示空状态。</li>
+          <li><code>GET /api/provenance</code>：<code>model</code>、<code>data</code>、<code>config</code>、<code>decisions</code>；未识别的结构按原始字段展示。</li>
+          <li><code>POST /api/runs</code>：请求体 <code>{filename, content, mode}</code>（<code>mode</code> 为 <code>sample</code> / <code>formal</code>），返回 <code>run_id</code>。</li>
+          <li><code>GET /api/runs</code>：<code>{items: [{run_id, mode, filename, status, created_at, timing, summary}]}</code>；字段缺失时运行历史显示「—」或空状态。</li>
+          <li><code>GET /api/runs/{id}</code>：<code>status</code>、<code>timing</code>、<code>summary</code>、<code>error</code>、<code>artifacts</code>；下载 <code>?kind=csv|meta|input</code>。</li>
+        </ul>
+      </details>
+    </div>
+  </footer>
+
+  <!-- 预测详情抽屉 -->
+  <dialog class="dialog dialog--drawer" id="detail-dialog" aria-labelledby="detail-title">
+    <div class="dialog__head">
+      <div class="dialog__heading">
+        <h2 class="dialog__title" id="detail-title">—</h2>
+      </div>
+      <button type="button" class="iconbtn" id="detail-close" aria-label="关闭详情">
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+    <div class="dialog__body" id="detail-body"></div>
+    <div class="dialog__foot">
+      <button type="button" class="btn btn--ghost btn--sm" id="detail-prev">上一条</button>
+      <span class="dialog__pos" id="detail-pos"></span>
+      <button type="button" class="btn btn--ghost btn--sm" id="detail-next">下一条</button>
+    </div>
+  </dialog>
+
+  <!-- 正式运行二次确认 -->
+  <dialog class="dialog" id="confirm-dialog" aria-labelledby="confirm-title">
+    <div class="dialog__head">
+      <div class="dialog__heading">
+        <h2 class="dialog__title" id="confirm-title">确认提交正式评测输入？</h2>
+      </div>
+    </div>
+    <div class="dialog__body" id="confirm-body"></div>
+    <div class="dialog__foot dialog__foot--end">
+      <label class="checkline">
+        <input type="checkbox" id="confirm-check">
+        <span>我已核对输入文件，确认以正式运行方式提交；模型、校准与阈值保持封版不变。</span>
+      </label>
+      <div class="dialog__actions">
+        <button type="button" class="btn btn--ghost" id="confirm-cancel">取消</button>
+        <button type="button" class="btn btn--primary" id="confirm-ok" disabled>确认并启动正式运行</button>
+      </div>
+    </div>
+  </dialog>
+
+  <noscript>
+    <p class="noscript">本工作台需要启用 JavaScript 才能从本地 API 读取数据。</p>
+  </noscript>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

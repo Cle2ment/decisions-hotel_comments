@@ -28,11 +28,18 @@ pred_label 取数据标签约定：1=正向，0=负向；confidence 为温度校
 其他可选能力（默认全部关闭，行为与既有口径逐位一致）：
 - 预热：``warmup_agent`` 用固定的非测试短评论按当前推理模式前向一次，
   预热时间计入 meta 的 model_load_sec，不计入任何逐样本 latency；
+- 预加载复用：``predict_csv`` 可选传入已加载的
+  agent/run_config/temperature/load_seconds（常驻推理服务复用同一模型，
+  不实现第二套推理）；不传时仍走 ``load_run`` 冷启动，默认行为逐位不变；
 - 混合决策头：run config 的 ``fusion`` 字段（见 ``fusion`` 模块）把 Laya
   概率与 TF-IDF 基线概率加权融合（可选融合后温度校准），fusion 存在时
   逐样本耗时包含 Laya 前向与 baseline 概率计算；
 - TF32：run config ``allow_tf32=true`` 或 CLI ``--tf32`` 才启用
   （matmul precision high + cuda/cudnn allow_tf32），默认 FP32 highest 不变。
+- CUDA Graph（路线A，见 ``cuda_graph`` 模块）：``predict_csv`` /
+  ``predict_with_fallback_timed`` 可选传入常驻服务启动时捕获的
+  ``graph_runner``（N=2 长度桶），命中批次优先 Graph 回放，未命中批次
+  回退 eager；不传（默认）时调用链与既有实现逐位一致。
 """
 
 from __future__ import annotations
@@ -42,7 +49,7 @@ import math
 import os
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 import pandas as pd
@@ -68,6 +75,24 @@ from train import build_items, compute_logits
 
 if TYPE_CHECKING:
     from laya.agent import Agent
+
+
+class GraphReplayRunner(Protocol):
+    """路线A可选加速入口的结构契约（实现见 ``cuda_graph.CudaGraphRunner``）。
+
+    predict 模块不依赖 cuda_graph 实现：任何提供 ``accel_mode`` /
+    ``replay_logits`` / ``status`` 的对象都可注入；缺省（None）时行为与
+    既有实现逐位一致。
+    """
+
+    accel_mode: str
+
+    def replay_logits(
+        self, items: list[dict[str, Any]], max_len: int, head_max_len: int
+    ) -> np.ndarray | None: ...
+
+    def status(self) -> dict[str, Any]: ...
+
 
 #: “无文本证据”回退：正类概率 0.5（阈值规则下 prediction=1, confidence=0.5）
 FALLBACK_PROB_POSITIVE = 0.5
@@ -271,6 +296,7 @@ def _forward_average_option_order_probs(
     max_len: int,
     head_max_len: int,
     batch_size: int,
+    graph_runner: GraphReplayRunner | None = None,
 ) -> np.ndarray:
     """非空评论块的双顺序前向：current 与 current_reversed 各前向一次。
 
@@ -281,7 +307,9 @@ def _forward_average_option_order_probs(
     batch_size=1 时把每条评论的 current/reversed 两个 item 合并成 batch=2
     一次前向（每条评论一次前向，概率与两次独立前向一致，允许浮点微差）；
     batch_size=2 时保持每个顺序一批（两批前向），遵守批大小 ≤2。
-    调用方计时必须包含全部前向。
+    ``graph_runner`` 非 None 时 N=2 块优先 Graph 回放（见
+    ``_compute_logits_accel``），未命中块回退 eager。调用方计时必须包含
+    全部前向。
     """
     items_by_order: list[list[dict]] = []
     for question in (QUESTION_CURRENT, QUESTION_CURRENT_REVERSED):
@@ -305,26 +333,14 @@ def _forward_average_option_order_probs(
         merged = [
             item for pair in zip(items_by_order[0], items_by_order[1]) for item in pair
         ]
-        logits = compute_logits(
-            agent.model,
-            agent.tok,
-            merged,
-            agent.device,
-            max_len,
-            head_max_len,
-            batch_size=2,
+        logits = _compute_logits_accel(
+            agent, merged, max_len, head_max_len, 2, graph_runner
         )
         logits_by_order = [logits[0::2], logits[1::2]]
     else:
         logits_by_order = [
-            compute_logits(
-                agent.model,
-                agent.tok,
-                items,
-                agent.device,
-                max_len,
-                head_max_len,
-                batch_size=batch_size,
+            _compute_logits_accel(
+                agent, items, max_len, head_max_len, batch_size, graph_runner
             )
             for items in items_by_order
         ]
@@ -335,6 +351,61 @@ def _forward_average_option_order_probs(
         )
     ]
     return average_option_order_probs(probs_by_order[0], probs_by_order[1])
+
+
+def _compute_logits_accel(
+    agent,
+    items: list[dict[str, Any]],
+    max_len: int,
+    head_max_len: int,
+    batch_size: int,
+    graph_runner: GraphReplayRunner | None,
+) -> np.ndarray:
+    """前向入口：优先 Graph 回放（可选加速），未命中批次回退 eager compute_logits。
+
+    graph_runner 为 None（默认）时与既有 compute_logits 路径逐位一致；
+    非 None 时按 batch_size 切块，每块优先 ``replay_logits``，未命中
+    （N!=2、超桶等）的块回退 eager（逐块口径与原实现一致）。
+    """
+    if graph_runner is None:
+        return compute_logits(
+            agent.model,
+            agent.tok,
+            items,
+            agent.device,
+            max_len,
+            head_max_len,
+            batch_size=batch_size,
+        )
+    if len(items) <= batch_size:
+        logits = graph_runner.replay_logits(items, max_len, head_max_len)
+        if logits is not None:
+            return logits
+        return compute_logits(
+            agent.model,
+            agent.tok,
+            items,
+            agent.device,
+            max_len,
+            head_max_len,
+            batch_size=batch_size,
+        )
+    outs = []
+    for start in range(0, len(items), batch_size):
+        chunk = items[start : start + batch_size]
+        logits = graph_runner.replay_logits(chunk, max_len, head_max_len)
+        if logits is None:
+            logits = compute_logits(
+                agent.model,
+                agent.tok,
+                chunk,
+                agent.device,
+                max_len,
+                head_max_len,
+                batch_size=len(chunk),
+            )
+        outs.append(logits)
+    return np.concatenate(outs, axis=0)
 
 
 def predict_probs(
@@ -428,6 +499,7 @@ def predict_with_fallback_timed(
     option_order: str = OPTION_ORDER_CURRENT,
     decision_threshold: float = DEFAULT_DECISION_THRESHOLD,
     fusion: FusedBaseline | None = None,
+    graph_runner: GraphReplayRunner | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """带逐行耗时的预测：返回 ((N,2) 概率, prediction, fallback_mask, latency_ms)。
 
@@ -442,6 +514,8 @@ def predict_with_fallback_timed(
     - fusion 存在时：批内 baseline 概率计算在计时段内（耗时包含
       Laya 与 baseline）；空行回退的 Laya 0.5 与 baseline 概率按同一
       权重融合（不计时，latency 仍为 0）；无 fusion 时回退恒为 0.5。
+    - graph_runner 非 None（路线A可选加速）：N=2 批次优先 CUDA Graph 回放，
+      未命中批次回退 eager；计时口径不变（耗时包含实际执行的前向）。
     空/纯空白行走确定性回退，latency=0，不调用模型。
     prediction 按 decision_threshold 统一判定（默认 0.5，与既有行为一致）。
     """
@@ -460,7 +534,13 @@ def predict_with_fallback_timed(
         t0 = time.perf_counter()
         if option_order == OPTION_ORDER_AVERAGE_CURRENT_REVERSED:
             batch_probs = _forward_average_option_order_probs(
-                agent, chunk, temperature, max_len, head_max_len, batch_size
+                agent,
+                chunk,
+                temperature,
+                max_len,
+                head_max_len,
+                batch_size,
+                graph_runner,
             )
         else:
             items, skipped = build_items(
@@ -470,14 +550,8 @@ def predict_with_fallback_timed(
                 raise ValueError(
                     f"有评论无法编码（{skipped}），批内 {len(chunk)} 条仅 {len(items)} 条可用"
                 )
-            logits = compute_logits(
-                agent.model,
-                agent.tok,
-                items,
-                agent.device,
-                max_len,
-                head_max_len,
-                batch_size=batch_size,
+            logits = _compute_logits_accel(
+                agent, items, max_len, head_max_len, batch_size, graph_runner
             )
             batch_probs = apply_temperature(logits, temperature)
         if fusion is not None:
@@ -516,6 +590,12 @@ def predict_csv(
     warmup: bool = True,
     tf32: bool = False,
     repo_root: str | Path | None = None,
+    *,
+    preloaded_agent: Agent | None = None,
+    preloaded_run_config: dict | None = None,
+    preloaded_temperature: float | None = None,
+    preloaded_load_seconds: float | None = None,
+    graph_runner: GraphReplayRunner | None = None,
 ) -> dict:
     """完整离线预测流程：写提交格式 CSV + ``<output>.meta.json``，返回运行摘要。
 
@@ -529,6 +609,20 @@ def predict_csv(
     warmup=True（默认）时模型加载后先按当前推理模式预热一次，预热与
     baseline 加载时间一并计入 meta 的 model_load_sec；tf32=True 或 run
     config ``allow_tf32=true`` 时启用 TF32（默认 FP32 highest 不变）。
+
+    预加载复用（常驻推理服务专用，全部为 keyword-only 可选参数）：
+    ``preloaded_agent`` 非空时跳过 ``load_run``，直接使用传入的
+    agent/run_config/temperature（后两者必须同时提供），模型不重新加载；
+    ``preloaded_load_seconds`` 为服务启动时的模型加载耗时（缺省 0.0，计入
+    meta 的 model_load_sec）。此时调用方应传 ``warmup=False``（预热已在
+    服务启动时完成），返回摘要额外带 ``model_reused=True``。仅提供部分预加载
+    参数（如只有 run_config 而无 agent）会被静默忽略，故直接报错。四个参数
+    全部缺省时与既有冷启动行为逐位一致（摘要不新增任何键）。
+
+    CUDA Graph 加速（keyword-only ``graph_runner``，路线A）：传入常驻服务
+    启动时捕获的 ``cuda_graph.CudaGraphRunner`` 后，N=2 批次优先 Graph 回放，
+    未命中批次回退 eager；摘要新增 ``accel_mode`` 与 ``cuda_graph_status``。
+    缺省（默认）完全不触碰该入口，行为与既有实现逐位一致。
     """
     from submission_io import build_meta, write_meta, write_submission
 
@@ -537,7 +631,34 @@ def predict_csv(
     if batch_size not in (1, 2):
         raise ValueError(f"batch_size 只允许 1 或 2，得到 {batch_size}")
 
-    agent, run_config, temperature, load_seconds = load_run(model_dir, run_dir, device)
+    if preloaded_agent is not None:
+        if preloaded_run_config is None or preloaded_temperature is None:
+            raise ValueError(
+                "预加载复用必须同时提供 preloaded_agent/preloaded_run_config/"
+                f"preloaded_temperature，得到 run_config={preloaded_run_config!r}, "
+                f"temperature={preloaded_temperature!r}"
+            )
+        agent = preloaded_agent
+        run_config = preloaded_run_config
+        temperature = preloaded_temperature
+        load_seconds = (
+            0.0 if preloaded_load_seconds is None else float(preloaded_load_seconds)
+        )
+        model_reused = True
+    else:
+        if (
+            preloaded_run_config is not None
+            or preloaded_temperature is not None
+            or preloaded_load_seconds is not None
+        ):
+            raise ValueError(
+                "预加载参数必须从 preloaded_agent 开始配套提供；只给 "
+                "run_config/temperature/load_seconds 会被静默忽略，故直接报错"
+            )
+        agent, run_config, temperature, load_seconds = load_run(
+            model_dir, run_dir, device
+        )
+        model_reused = False
     option_order, decision_threshold = resolve_inference_options(run_config)
     if tf32 or resolve_allow_tf32(run_config):
         enable_tf32()
@@ -562,6 +683,7 @@ def predict_csv(
         option_order=option_order,
         decision_threshold=decision_threshold,
         fusion=fusion,
+        graph_runner=graph_runner,
     )
     if agent.device.type == "cuda":
         torch.cuda.synchronize()
@@ -602,7 +724,7 @@ def predict_csv(
             "fusion：耗时包含 Laya 前向、baseline 概率计算与可选校准；"
             "空行回退按同一权重融合并校准（latency=0）；"
         ) + latency_scope
-    return {
+    summary: dict = {
         "rows": len(out),
         "output": str(out_path),
         "meta": str(meta_path),
@@ -617,3 +739,11 @@ def predict_csv(
         "allow_tf32": tf32 or resolve_allow_tf32(run_config),
         "latency_scope": latency_scope,
     }
+    if graph_runner is not None:
+        # 可选加速入口：仅显式传入 runner 时新增（冷启动摘要键集不变）
+        summary["accel_mode"] = graph_runner.accel_mode
+        summary["cuda_graph_status"] = graph_runner.status()
+    if model_reused:
+        # 仅预加载复用时新增；冷启动摘要保持既有键逐位不变
+        summary["model_reused"] = True
+    return summary
