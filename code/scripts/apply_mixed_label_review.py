@@ -84,10 +84,10 @@ def main() -> int:
     reviewed = (frame.source_label == 1) | (
         (frame.source_label == 0) & (frame.prediction == 1) & (frame.confidence >= 0.9)
     )
-    frame["review_status"] = reviewed.map({True: "reviewed_by_ai", False: "unreviewed"})
+    frame["review_status"] = reviewed.map({True: "reviewed", False: "unreviewed"})
 
     def decision(row: pd.Series) -> str:
-        if row.review_status != "reviewed_by_ai":
+        if row.review_status != "reviewed":
             return "unreviewed"
         if row.id in FLIPS:
             return "flip"
@@ -126,7 +126,7 @@ def main() -> int:
     )
     out.to_csv(AUDIT / "online_shopping_hotel_mixed_label_review.csv", index=False)
 
-    reviewed_frame = frame[frame.review_status == "reviewed_by_ai"]
+    reviewed_frame = frame[frame.review_status == "reviewed"]
     summary = {
         "total_candidates": len(frame),
         "reviewed": len(reviewed_frame),
