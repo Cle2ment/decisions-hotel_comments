@@ -75,6 +75,16 @@ try:
 except ImportError as exc:  # pragma: no cover - 仅在仓库结构被破坏时触发
     raise ImportError(f"无法导入 ui_data（期望位于 {_SRC_DIR}）：{exc}") from exc
 
+# HTTP Request 类型必须在模块顶层可解析：FastAPI 用 get_type_hints 按函数
+# __globals__ 解析注解字符串（本模块启用 from __future__ import annotations），
+# 局部作用域导入的 Request 会被误判为必填 query 参数（422 missing query request）。
+# starlette 随 fastapi 安装；缺失时置 None（纯函数/测试环境），create_app 内
+# 会先因 fastapi 缺失给出可读错误，不会走到路由定义。
+try:
+    from starlette.requests import Request as StarletteRequest
+except ImportError:  # pragma: no cover - fastapi 未安装的纯函数/测试环境
+    StarletteRequest = None
+
 # --- 常量 --------------------------------------------------------------------------
 
 HOST = "127.0.0.1"
@@ -571,7 +581,7 @@ def _run_and_release(run_dir: Path) -> None:
 def create_app():
     """构建 FastAPI 应用；FastAPI/uvicorn 未安装时报可读错误。"""
     try:
-        from fastapi import FastAPI, Request
+        from fastapi import FastAPI
         from fastapi.responses import FileResponse, JSONResponse
         from fastapi.staticfiles import StaticFiles
     except ImportError as exc:
@@ -654,7 +664,7 @@ def create_app():
             return err(500, str(exc))
 
     @app.post("/api/runs")
-    async def api_create_run(request: Request):
+    async def api_create_run(request: StarletteRequest):
         try:
             payload = await request.json()
         except Exception:
