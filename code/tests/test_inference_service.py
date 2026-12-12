@@ -26,9 +26,12 @@ import pytest
 import torch
 import uvicorn
 
+import inference_service
 from inference_service import SERVICE_HOST, create_app
+from modeling import REVISION
 from predict import predict_csv
 from submission_io import validate_meta
+from worker_identity import SNAPSHOT_ASSETS
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -311,6 +314,112 @@ def test_health_and_info_after_startup(server):
     assert timings["startup_total_sec"] > 0
 
 
+def test_info_records_loading_identity_without_rereading_files(tmp_path, monkeypatch):
+    model = tmp_path / REVISION
+    for rel in SNAPSHOT_ASSETS:
+        path = model / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"snapshot")
+    run = _write_run_dir(tmp_path)
+    head = run / "head.pt"
+    head.write_bytes(b"loaded head")
+    baseline = tmp_path / "baseline.joblib"
+    baseline.write_bytes(b"fallback")
+    calibration = tmp_path / "direction.joblib"
+    calibration.write_bytes(b"calibrator")
+    (run / "config.json").write_text(
+        json.dumps(
+            {
+                "revision": REVISION,
+                "max_len": MAX_LEN,
+                "head_max_len": HEAD_MAX_LEN,
+                "inference_option_order": "average_current_reversed",
+                "fusion": {
+                    "method": "confidence_fallback",
+                    "confidence_threshold": 0.9,
+                    "laya_weight": 0.9,
+                    "baseline_weight": 0.1,
+                    "baseline_model": baseline.name,
+                    "calibration_method": "direction_isotonic",
+                    "calibration_model": calibration.name,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_load(model_dir, run_dir, device):
+        assert model_dir == model.resolve()
+        assert run_dir == run.resolve()
+        agent, cfg, temperature, seconds = _make_fake_loader()(
+            model_dir, run_dir, device
+        )
+        agent.revision = REVISION
+        return agent, cfg, temperature, seconds
+
+    monkeypatch.setattr(inference_service, "load_run", fake_load)
+    launch_id = "c3e5a756-7d81-4423-ad7d-abb2bbda749c"
+    app = create_app(
+        model_dir=model,
+        run_dir=run,
+        repo_root=tmp_path,
+        warmer=_fake_warmer,
+        launch_id=launch_id,
+    )
+    with _UvicornTestServer(app) as srv:
+        info = _get_json(srv.base, "/info")
+        assert info["launch_id"] == launch_id
+        identity = info["worker_identity"]
+        assert identity["revision"] == identity["run_revision"] == REVISION
+        assert identity["model_dir"] == str(model.resolve())
+        assert identity["run_dir"] == str(run.resolve())
+        assert (
+            identity["config"]["inference_option_order"] == "average_current_reversed"
+        )
+        assert (
+            identity["asset_sha256"]["run/head.pt"]
+            == hashlib.sha256(b"loaded head").hexdigest()
+        )
+        assert (
+            identity["asset_sha256"]["model/model.safetensors"]
+            == hashlib.sha256(b"snapshot").hexdigest()
+        )
+        assert (
+            identity["asset_sha256"]["fusion/baseline"]
+            == hashlib.sha256(b"fallback").hexdigest()
+        )
+        assert (
+            identity["asset_sha256"]["fusion/calibration"]
+            == hashlib.sha256(b"calibrator").hexdigest()
+        )
+        head.write_bytes(b"changed head")
+        baseline.unlink()
+        assert _get_json(srv.base, "/info")["worker_identity"] == identity
+
+
+def test_predict_preserves_utf8_bytes_with_crlf_in_quoted_field(server):
+    content = '\ufeffid,review\r\nS1,"干净\r\n服务好"\r\nS2,一般\r\n'
+    status, body = _post_json(
+        server.base,
+        "/predict",
+        {"filename": "crlf.csv", "content": content, "mode": "sample"},
+    )
+    assert status == 200
+    assert body["rows"] == 2
+    saved = Path(body["paths"]["input"]).read_bytes()
+    assert saved == content.encode("utf-8")
+    sha = hashlib.sha256(saved).hexdigest()
+    run_meta = json.loads(Path(body["paths"]["run_meta"]).read_text(encoding="utf-8"))
+    assert run_meta["input"] == {
+        "filename": "crlf.csv",
+        "bytes": len(saved),
+        "sha256": sha,
+    }
+    assert (
+        body["summary"]["meta_content"]["input_sha256"] == body["input_sha256"] == sha
+    )
+
+
 def test_predict_sample_writes_run_dir_artifacts(server):
     status, body = _post_json(
         server.base,
@@ -324,7 +433,7 @@ def test_predict_sample_writes_run_dir_artifacts(server):
 
     run_path = Path(body["paths"]["run_dir"])
     assert run_path.parent == Path(server.runs_root)  # artifacts/ui_runs/<run_id>/
-    assert (run_path / "in.csv").read_text(encoding="utf-8") == CONTENT_2ROWS
+    assert (run_path / "in.csv").read_bytes() == CONTENT_2ROWS.encode("utf-8")
     sha = hashlib.sha256(CONTENT_2ROWS.encode("utf-8")).hexdigest()
     assert body["input_sha256"] == sha
 

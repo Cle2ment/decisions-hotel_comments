@@ -16,8 +16,8 @@
   （pandas 解析漂移＝前导零丢失，直接报错）、空评论计数；
 - 输出目录 artifacts/pk_acceptance/<timestamp>/ 可写。
 
-阶段 2 服务：127.0.0.1:8766 已有就绪服务则复用（校验 device/cuda_graph/
-batch_size=1 配置一致，不符报错）；否则子进程启动 ``src/inference_service.py``
+阶段 2 服务：已有就绪服务则复用；复用与冷启动均校验启动身份、封版资产和运行配置。
+否则子进程启动 ``src/inference_service.py``
 [--device cuda] [--cuda-graph] 并轮询 /health；启动与预热耗时单列；
 结束后清理由本脚本启动的服务（复用的服务不动）。
 
@@ -43,16 +43,15 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
-
-import numpy as np
-import pandas as pd
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 CODE_DIR = SCRIPTS_DIR.parent
@@ -61,6 +60,8 @@ REPO_ROOT = CODE_DIR.parent
 # 扁平布局：预检复用 src/ 的口径实现（is_empty_review、固定 revision）。
 # insert(0) 保证 src/ 优先于 scripts/（scripts/ 内有同名 predict.py）。
 sys.path.insert(0, str(CODE_DIR / "src"))
+
+from worker_identity import sha256_file
 
 SERVICE_HOST = "127.0.0.1"
 SERVICE_PORT = 8766
@@ -105,15 +106,6 @@ def _write_json(path: Path, payload: dict) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
         f.write("\n")
-
-
-def sha256_file(path: Path) -> str:
-    """流式 SHA-256（资产与输入哈希，供 PK 留档比对）。"""
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def fixed_revision() -> str:
@@ -187,6 +179,8 @@ def check_input_csv(path: Path) -> dict:
     （与预测管线同一 pandas 口径比对，前导零/数字格式漂移直接报错）、
     空评论计数（与 predict.is_empty_review 同一口径）。
     """
+    import pandas as pd
+
     if not path.is_file():
         raise PkCheckError(f"输入文件不存在: {path}")
     fieldnames, rows = read_raw_rows(path)
@@ -313,7 +307,7 @@ def http_get_json(url: str, timeout: float) -> dict | None:
     try:
         with urlopen(url, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (URLError, TimeoutError, OSError, json.JSONDecodeError):
+    except (URLError, TimeoutError, OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -328,9 +322,20 @@ def fetch_service_info(port: int) -> dict:
     return http_get_json(f"http://{SERVICE_HOST}:{port}/info", timeout=10.0) or {}
 
 
-def start_service(device: str, cuda_graph: bool, log_path: Path) -> subprocess.Popen:
+def start_service(
+    device: str, cuda_graph: bool, port: int, log_path: Path, launch_id: str
+) -> subprocess.Popen:
     """子进程启动常驻推理服务；stdout/stderr 全量写入日志文件。"""
-    command = [sys.executable, "src/inference_service.py", "--device", device]
+    command = [
+        sys.executable,
+        "src/inference_service.py",
+        "--device",
+        device,
+        "--port",
+        str(port),
+        "--launch-id",
+        launch_id,
+    ]
     if cuda_graph:
         command.append("--cuda-graph")
     with open(log_path, "ab") as log_file:
@@ -381,31 +386,141 @@ def wait_service_ready(
 
 
 def stop_service(proc: subprocess.Popen) -> None:
-    """终止本脚本启动的服务（Windows terminate 为硬终止，随后 wait 回收）。"""
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=10)
+    """只回收本脚本启动的进程；Windows 从仍存活的 launcher 清理整棵树。"""
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        taskkill = (
+            Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            / "System32"
+            / "taskkill.exe"
+        )
+        result = subprocess.run(
+            [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+            check=False,
+            capture_output=True,
+            timeout=15,
+        )
+        if result.returncode != 0:
+            raise PkCheckError(
+                f"无法回收自有 launcher PID {proc.pid} 的进程树（taskkill exit={result.returncode}）"
+            )
+        proc.wait(timeout=15)
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
 
 
-def reuse_mismatches(info: dict, device: str, cuda_graph: bool) -> list[str]:
-    """复用已有服务前的配置一致性检查；返回不一致描述（空 = 可复用）。"""
+def reuse_mismatches(
+    info: dict, device: str, cuda_graph: bool, expected: dict
+) -> list[str]:
+    """同时用于复用和冷启动；空列表表示符合封版验收口径。"""
     mismatches: list[str] = []
+    if info.get("service") != "inference" or info.get("ready") is not True:
+        mismatches.append("/info 未报告就绪的 inference worker")
     actual_device = str(info.get("device") or "")
-    if device.startswith("cuda") and not actual_device.startswith("cuda"):
+    if actual_device != device and not (
+        device == "cuda" and actual_device.startswith("cuda:")
+    ):
         mismatches.append(f"device={actual_device!r}（要求 {device}）")
-    if device == "cpu" and actual_device != "cpu":
-        mismatches.append(f"device={actual_device!r}（要求 cpu）")
-    if bool(info.get("cuda_graph_enabled")) != cuda_graph:
+    # 仅匹配请求的 Graph 模式；实际 accel_mode=eager 可以是捕获失败回退。
+    if info.get("cuda_graph_enabled") is not cuda_graph:
         mismatches.append(
             f"cuda_graph_enabled={info.get('cuda_graph_enabled')}（要求 {cuda_graph}）"
         )
     if info.get("batch_size") != 1:
         mismatches.append(f"batch_size={info.get('batch_size')}（验收口径要求 1）")
+    if info.get("tf32") is not False or info.get("warmup_at_startup") is not True:
+        mismatches.append("PK 要求预热开启且不启用 CLI TF32")
+    identity = info.get("worker_identity")
+    if not isinstance(identity, dict) or identity.get("schema") != expected["schema"]:
+        mismatches.append("缺少兼容的 worker_identity（请使用当前版本重启）")
+        return mismatches
+    for key in ("revision", "run_revision", "model_dir", "run_dir", "config"):
+        if identity.get(key) != expected[key]:
+            mismatches.append(f"worker_identity.{key} 与本地封版不一致")
+    digests = identity.get("asset_sha256")
+    if not isinstance(digests, dict):
+        mismatches.append("worker_identity 缺少启动资产 SHA-256")
+    else:
+        expected_digests = expected["asset_sha256"]
+        changed = [
+            key
+            for key in sorted(digests.keys() | expected_digests.keys())
+            if digests.get(key) != expected_digests.get(key)
+        ]
+        if changed:
+            mismatches.append("启动资产 SHA-256 不一致: " + ", ".join(changed))
     return mismatches
+
+
+def expected_worker_identity(repo_root: Path) -> dict:
+    from calibration import load_temperature
+    from modeling import REVISION, snapshot_dir
+    from worker_identity import build_identity, identity_assets, read_run_config
+
+    model = snapshot_dir(repo_root / "artifacts" / "hf_cache")
+    run = repo_root / "artifacts" / "final" / "laya"
+    try:
+        cfg = read_run_config(run)
+        if cfg.get("revision") != REVISION or cfg.get("allow_tf32", False) is not False:
+            raise ValueError("封版 config.json 必须使用固定 revision 且禁用 TF32")
+        identity_files = identity_assets(model, run, repo_root, cfg)
+        return build_identity(
+            model,
+            run,
+            identity_files,
+            cfg,
+            load_temperature(run / "temperature.json"),
+            REVISION,
+        )
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        raise PkCheckError(
+            f"无法读取本地封版身份，请检查资产配置与文件: {exc}"
+        ) from exc
+
+
+def _port_listening(port: int) -> bool:
+    try:
+        with socket.create_connection((SERVICE_HOST, port), timeout=3):
+            return True
+    except ConnectionRefusedError:
+        return False
+    except OSError as exc:
+        raise PkCheckError(
+            f"无法确认端口 {port} 可用，请检查占用后重试: {exc}"
+        ) from exc
+
+
+def _verify_worker(
+    device: str, cuda_graph: bool, port: int, launch_id: str | None = None
+) -> dict:
+    info = fetch_service_info(port)
+    if launch_id is not None and info.get("launch_id") != launch_id:
+        raise PkCheckError(
+            f"端口 {port} 的 /info 启动标记未匹配本次启动；请检查端口占用"
+        )
+    if not info:
+        raise PkCheckError(
+            f"端口 {port} 无有效 /info，请检查端口占用并启动当前版本 worker"
+        )
+    if not isinstance(info.get("worker_identity"), dict):
+        raise PkCheckError(
+            f"端口 {port} 的 worker 缺少 worker_identity；请手动重启为当前版本"
+        )
+    mismatches = reuse_mismatches(
+        info, device, cuda_graph, expected_worker_identity(REPO_ROOT)
+    )
+    if mismatches:
+        raise PkCheckError(
+            f"端口 {port} 的 worker 与封版不一致；请检查本地资产并手动重启正确 worker: "
+            + "; ".join(mismatches)
+        )
+    return info
 
 
 def ensure_service(
@@ -421,41 +536,48 @@ def ensure_service(
     否则为脚本启动的进程（调用方负责 stop_service）。失败抛 PkCheckError。
     """
     existing = probe_service(port)
-    if existing is not None:
-        if not existing.get("ready") or existing.get("startup_error"):
+    if existing is not None or _port_listening(port):
+        if (
+            not existing
+            or existing.get("ready") is not True
+            or existing.get("startup_error")
+        ):
             raise PkCheckError(
-                f"端口 {port} 已有推理服务但未就绪"
-                f"（ready={existing.get('ready')}, "
-                f"startup_error={existing.get('startup_error')}），"
-                "请先停止或修复该服务后重试"
+                f"端口 {port} 已占用，但没有就绪的推理服务"
+                f"（/health={existing}）；请手动检查或修复该服务后重试"
             )
-        info = fetch_service_info(port)
-        mismatches = reuse_mismatches(info, device, cuda_graph)
-        if mismatches:
-            raise PkCheckError(
-                "已有服务配置与本次验收不一致，请先停止该服务: " + "; ".join(mismatches)
-            )
-        return None, info
+        return None, _verify_worker(device, cuda_graph, port)
 
+    launch_id = str(uuid.uuid4())
     t0 = time.perf_counter()
-    proc = start_service(device, cuda_graph, log_path)
-    wait_service_ready(port, proc, service_timeout, log_path)
-    info = fetch_service_info(port)
-    info["start_elapsed_sec"] = round(time.perf_counter() - t0, 2)
+    proc = start_service(device, cuda_graph, port, log_path, launch_id)
+    try:
+        wait_service_ready(port, proc, service_timeout, log_path)
+        start_elapsed_sec = round(time.perf_counter() - t0, 2)
+        info = _verify_worker(device, cuda_graph, port, launch_id=launch_id)
+        info["start_elapsed_sec"] = start_elapsed_sec
+    except BaseException as exc:
+        try:
+            stop_service(proc)
+        except (OSError, subprocess.TimeoutExpired, PkCheckError) as cleanup:
+            raise PkCheckError(f"{exc}；另外，回收自有 worker 失败: {cleanup}") from exc
+        raise
     return proc, info
 
 
 def service_summary(
-    info: dict, reused: bool, pid: int | None, log_path: Path | None
+    info: dict, reused: bool, launcher_pid: int | None, log_path: Path | None
 ) -> dict:
     """服务段汇总：启动与预热耗时单列（复用服务取 /info 中的启动记录）。"""
     timings = info.get("startup_timings") or {}
     record: dict = {
         "reused": reused,
-        "pid": pid,
+        "pid": info.get("pid"),
+        "launcher_pid": launcher_pid,
         "device": info.get("device"),
         "cuda_graph": bool(info.get("cuda_graph_enabled")),
         "accel_mode": info.get("accel_mode"),
+        "worker_identity": info.get("worker_identity"),
         "batch_size": info.get("batch_size"),
         "start_elapsed_sec": info.get("start_elapsed_sec"),
         "model_load_sec": timings.get("model_load_sec"),
@@ -492,11 +614,15 @@ def parse_predict_stdout(text: str) -> dict:
 
 def _latency_values(csv_path: Path) -> list[float]:
     """输出 CSV 的逐行 latency_ms（batch=1 逐条口径，P50/P95 的原始数据）。"""
+    import pandas as pd
+
     df = pd.read_csv(csv_path, encoding="utf-8-sig", keep_default_na=False)
     return pd.to_numeric(df["latency_ms"], errors="coerce").dropna().tolist()
 
 
 def _percentile(values: list[float], q: float) -> float | None:
+    import numpy as np
+
     if not values:
         return None
     return round(float(np.percentile(np.asarray(values, dtype=float), q)), 3)
@@ -799,7 +925,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="本机 PK 预检与一键验收（口径见 docs/PK_ACCEPTANCE.md）"
     )
-    parser.add_argument("--input", required=True, help="输入 CSV（id,review 两列）")
+    parser.add_argument("--input", help="输入 CSV（id,review 两列；验收必填）")
+    parser.add_argument(
+        "--probe-worker",
+        action="store_true",
+        help="仅校验本机 worker：0 符合封版，1 已占用但不符合，3 没有监听",
+    )
     parser.add_argument("--repeat", type=int, default=3, help="预测次数（默认 3）")
     parser.add_argument(
         "--device",
@@ -830,11 +961,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.repeat < 1:
         parser.error("--repeat 必须 >= 1")
+    if not 1 <= args.port <= 65535:
+        parser.error("--port 必须在 1..65535 之间")
+    if not args.probe_worker and args.input is None:
+        parser.error("验收必填 --input")
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.probe_worker:
+        try:
+            if not _port_listening(args.port):
+                return 3
+            info = _verify_worker(args.device, args.cuda_graph, args.port)
+        except PkCheckError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        print(f"worker 封版校验通过（accel_mode={info.get('accel_mode')}）")
+        return 0
     input_path = Path(args.input).resolve()
     out_dir = _new_acceptance_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -880,7 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
         summary["service"] = service_summary(
             info,
             reused=proc is None,
-            pid=proc.pid if proc is not None else None,
+            launcher_pid=proc.pid if proc is not None else None,
             log_path=service_log if started_by_script else None,
         )
         start_text = summary["service"].get("start_elapsed_sec")
@@ -962,9 +1107,15 @@ def main(argv: list[str] | None = None) -> int:
         exit_code = 1
     finally:
         if started_by_script and proc is not None:
-            stop_service(proc)
-            if isinstance(summary.get("service"), dict):
-                summary["service"]["stopped_by_script"] = True
+            try:
+                stop_service(proc)
+            except (OSError, subprocess.TimeoutExpired, PkCheckError) as exc:
+                summary["errors"].append(f"回收自有 worker 失败: {exc}")
+                exit_code = 1
+            else:
+                service_record = summary.get("service")
+                if isinstance(service_record, dict):
+                    service_record["stopped_by_script"] = True
     return _finalize(summary, exit_code)
 
 

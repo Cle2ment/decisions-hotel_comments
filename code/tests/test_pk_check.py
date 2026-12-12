@@ -11,7 +11,10 @@ import hashlib
 import json
 import shutil
 import sys
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -19,6 +22,7 @@ import pytest
 # 前置会让后续测试误导入 scripts/predict.py。
 sys.path.append(str(Path(__file__).resolve().parents[1] / "scripts"))
 
+import pk_check  # ty: ignore[import-not-found]
 from pk_check import (  # ty: ignore[import-not-found]
     ASSET_FILES,
     OUTPUT_COLUMNS,
@@ -347,12 +351,180 @@ def test_parse_predict_stdout_rejects_garbage():
         parse_predict_stdout("no json here\n")
 
 
-def test_reuse_mismatches_device_graph_and_batch():
-    ok_info = {"device": "cuda", "cuda_graph_enabled": True, "batch_size": 1}
-    assert reuse_mismatches(ok_info, "cuda", True) == []
-    cpu_info = {"device": "cpu", "cuda_graph_enabled": False, "batch_size": 2}
-    mismatches = reuse_mismatches(cpu_info, "cuda", True)
+@pytest.fixture
+def sealed_worker(tmp_path, monkeypatch):
+    from worker_identity import SNAPSHOT_ASSETS
+
+    repo = make_fake_repo(tmp_path)
+    snapshot = repo / pk_check.SNAPSHOT_DIR_REL / fixed_revision()
+    for rel in SNAPSHOT_ASSETS:
+        path = snapshot / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"snapshot")
+    run = repo / "artifacts/final/laya"
+    (run / "config.json").write_text(
+        json.dumps({"revision": fixed_revision(), "head_max_len": 256}),
+        encoding="utf-8",
+    )
+    (run / "temperature.json").write_text('{"temperature": 1}', encoding="utf-8")
+    monkeypatch.setattr(pk_check, "REPO_ROOT", repo)
+    return {
+        "service": "inference",
+        "ready": True,
+        "device": "cuda:0",
+        "cuda_graph_enabled": True,
+        "accel_mode": "eager",
+        "batch_size": 1,
+        "tf32": False,
+        "warmup_at_startup": True,
+        "worker_identity": pk_check.expected_worker_identity(repo),
+    }
+
+
+def test_reuse_mismatches_requires_device_graph_request_and_batch(sealed_worker):
+    assert (
+        reuse_mismatches(sealed_worker, "cuda", True, sealed_worker["worker_identity"])
+        == []
+    )
+    cpu_info = {
+        **sealed_worker,
+        "device": "cpu",
+        "cuda_graph_enabled": False,
+        "batch_size": 2,
+    }
+    mismatches = reuse_mismatches(
+        cpu_info, "cuda", True, sealed_worker["worker_identity"]
+    )
     assert len(mismatches) == 3
     assert any("device" in m for m in mismatches)
     assert any("cuda_graph" in m for m in mismatches)
     assert any("batch_size" in m for m in mismatches)
+
+
+@pytest.mark.parametrize(
+    ("damage", "error"),
+    [
+        ("legacy", "worker_identity"),
+        ("model_dir", "model_dir"),
+        ("run_dir", "run_dir"),
+        ("revision", "revision"),
+        ("config", "config"),
+        ("sha256", "run/head.pt"),
+        ("tf32", "TF32"),
+    ],
+)
+def test_ensure_service_rejects_mismatched_external_worker(
+    tmp_path,
+    monkeypatch,
+    sealed_worker,
+    damage,
+    error,
+):
+    if damage == "legacy":
+        sealed_worker.pop("worker_identity")
+    elif damage == "tf32":
+        sealed_worker["tf32"] = True
+    elif damage == "sha256":
+        (tmp_path / "artifacts/final/laya/head.pt").write_bytes(
+            b"replaced after startup"
+        )
+    else:
+        sealed_worker["worker_identity"][damage] = "incorrect"
+    monkeypatch.setattr(pk_check, "probe_service", lambda port: {"ready": True})
+    monkeypatch.setattr(pk_check, "fetch_service_info", lambda port: sealed_worker)
+    start, stop = Mock(), Mock()
+    monkeypatch.setattr(pk_check, "start_service", start)
+    monkeypatch.setattr(pk_check, "stop_service", stop)
+    with pytest.raises(PkCheckError, match=error):
+        pk_check.ensure_service("cuda", True, 14567, 1.0, tmp_path / "service.log")
+    start.assert_not_called()
+    stop.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure", ["wait", "identity", "launch_id", "missing_launch_id", None]
+)
+def test_ensure_service_passes_port_and_cleans_owned_startup_failure(
+    tmp_path,
+    monkeypatch,
+    sealed_worker,
+    failure,
+):
+    port = 14567
+    log = tmp_path / "service.log"
+    monkeypatch.setattr(pk_check, "probe_service", lambda port: None)
+    monkeypatch.setattr(pk_check, "_port_listening", lambda port: False)
+    child = Mock(pid=123)
+    popen = Mock(return_value=child)
+    monkeypatch.setattr(pk_check.subprocess, "Popen", popen)
+    clock = 100.0
+
+    def health_ready(*_args):
+        nonlocal clock
+        if failure == "wait":
+            raise PkCheckError("超时")
+        clock = 102.25
+
+    monkeypatch.setattr(pk_check.time, "perf_counter", lambda: clock)
+    wait = Mock(side_effect=health_ready)
+    monkeypatch.setattr(pk_check, "wait_service_ready", wait)
+    stop = Mock()
+    monkeypatch.setattr(pk_check, "stop_service", stop)
+
+    def worker_info(_port):
+        nonlocal clock
+        command = popen.call_args.args[0]
+        launch_id = command[command.index("--launch-id") + 1]
+        info = {**sealed_worker, "pid": 456}
+        if failure != "missing_launch_id":
+            info["launch_id"] = (
+                str(uuid.uuid4()) if failure == "launch_id" else launch_id
+            )
+        if failure == "identity":
+            info.pop("worker_identity")
+        clock = 140.0
+        return info
+
+    monkeypatch.setattr(pk_check, "fetch_service_info", worker_info)
+
+    if failure:
+        message = {
+            "wait": "超时",
+            "identity": "worker_identity",
+            "launch_id": "启动标记",
+            "missing_launch_id": "启动标记",
+        }[failure]
+        with pytest.raises(PkCheckError, match=message):
+            pk_check.ensure_service("cuda", True, port, 1.0, log)
+        stop.assert_called_once_with(child)
+    else:
+        proc, verified = pk_check.ensure_service("cuda", True, port, 1.0, log)
+        assert proc is child and verified["pid"] != child.pid
+        assert verified["start_elapsed_sec"] == 2.25
+        stop.assert_not_called()
+    wait.assert_called_once_with(port, child, 1.0, log)
+    command = popen.call_args.args[0]
+    assert command[command.index("--port") + 1] == str(port)
+    assert uuid.UUID(command[command.index("--launch-id") + 1]).version == 4
+
+
+@pytest.mark.parametrize("already_exited", [False, True])
+def test_stop_service_windows_targets_owned_launcher_tree(monkeypatch, already_exited):
+    monkeypatch.setattr(pk_check, "sys", SimpleNamespace(platform="win32"))
+    launcher = Mock(pid=123, **{"poll.return_value": 0 if already_exited else None})
+    taskkill = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(pk_check.subprocess, "run", taskkill)
+
+    pk_check.stop_service(launcher)
+
+    if already_exited:
+        taskkill.assert_not_called()
+        launcher.wait.assert_not_called()
+    else:
+        taskkill.assert_called_once()
+        command = taskkill.call_args.args[0]
+        assert Path(command[0]).name == "taskkill.exe"
+        assert command[1:] == ["/PID", "123", "/T", "/F"]
+        launcher.wait.assert_called_once_with(timeout=15)
+    launcher.terminate.assert_not_called()
+    launcher.kill.assert_not_called()

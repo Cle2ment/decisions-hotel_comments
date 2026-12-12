@@ -57,12 +57,13 @@ uv run python scripts/pk_check.py --input ../data/sample_input.csv --repeat 3 --
 
 ### 阶段 2：常驻推理服务（127.0.0.1:8766）
 
-- 已有服务：`GET /health` 就绪则**复用**，并从 `/info` 校验 `device`、
-  `cuda_graph_enabled`、`batch_size=1` 与本次参数一致，不一致直接报错（要求先停旧服务）；
-  未就绪或带 `startup_error` 的服务不复用，报错退出。
-- 无服务：以子进程启动 `src/inference_service.py --device cuda [--cuda-graph]`，
-  stdout/stderr 全量写入 `service.log`，轮询 `/health` 直到 ready；进程提前退出、
-  启动失败、超时都会给出日志尾部。
+- 已有服务：`GET /health` 就绪后，从 `/info` 校验设备、CUDA Graph 开关、
+  `batch_size=1` 和封版模型身份，全部匹配才复用。身份缺失、与本机封版资产不符，
+  或服务尚未就绪时，验收报错退出，不会终止已有服务。
+- 封版身份包括固定 revision、推理配置，以及快照、决策头、温度文件、回退模型和
+  校准器的启动时 SHA-256。验收会与当前本地资产比对；运行期间不要替换这些文件。
+- 无服务：在指定端口启动 `src/inference_service.py` 子进程，stdout/stderr 写入
+  `service.log`。就绪后同样校验身份；等待失败或身份不符时，会回收本脚本启动的子进程。
 - 启动耗时单列：脚本侧 `start_elapsed_sec`（进程拉起到 ready），以及服务自报的
   `model_load_sec` / `warmup_sec` / `startup_total_sec` / `cuda_graph_capture_sec`
   与 `accel_mode`（来自 `/info`）。
@@ -81,7 +82,8 @@ uv run python scripts/pk_check.py --input ../data/sample_input.csv --repeat 3 --
 - `latency_p50_ms` / `latency_p95_ms`：输出 CSV 逐行 `latency_ms`（batch=1 逐条、
   GPU 同步）的 P50 / P95 分位数；
 - `service_start_elapsed_sec`：镜像服务启动耗时（单列，不摊入单条耗时）；
-- `input_sha256_match`：服务端收到的输入副本哈希与本地 BOM 剥离后内容一致。
+- `input_sha256_match`：worker 保存的 UTF-8 字节与 CLI 实际提交的文本一致
+  （CLI 读取时去除 BOM、归一换行）。
 
 ### 阶段 4：校验与汇总
 
@@ -133,7 +135,7 @@ artifacts/pk_acceptance/<timestamp>/
 | 缺少资产（head.pt / 快照 / uv.lock 等） | 先完成训练/校准产物落盘与快照准备，再重跑 |
 | 输入不是 UTF-8 | 用 UTF-8（或 UTF-8-BOM）重新另存输入 |
 | id 前导零/数字格式漂移 | 给纯数字 id 加前缀（如 `ID0001`），避免 pandas 解析成整数 |
-| 端口 8766 已有服务但未就绪/配置不一致 | 排查或停止旧服务（复用要求 device/cuda_graph/batch_size 完全一致） |
+| 指定端口已有服务但未就绪、配置不一致或模型身份不匹配 | 排查或手动停止旧服务，再重跑验收 |
 | 单次预测失败/超时 | 看 `run_<i>.out` 与 `service.log` 尾部；单任务锁下并发请求会返回 409 |
 | 输出格式检查失败 | 看 `format_check.log` 的具体 errors 列表 |
 

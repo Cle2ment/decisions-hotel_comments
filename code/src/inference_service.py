@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -59,6 +60,12 @@ from predict import (
     predict_csv,
     read_prediction_input,
     warmup_agent,
+)
+from worker_identity import (
+    asset_stamps,
+    build_identity,
+    identity_assets,
+    read_run_config,
 )
 
 #: 服务固定监听地址与端口（协议约定，不对外网开放）。
@@ -158,12 +165,14 @@ class InferenceService:
         runs_root: str | Path | None = None,
         loader: Loader | None = None,
         warmer: Warmer | None = None,
+        port: int = SERVICE_PORT,
     ) -> None:
         if batch_size not in (1, 2):
             raise ValueError(f"batch_size 只允许 1 或 2，得到 {batch_size}")
         self.model_dir = Path(model_dir)
         self.run_dir = Path(run_dir)
         self.device = device
+        self.port = port
         self.repo_root = Path(repo_root) if repo_root is not None else _REPO_ROOT
         self.batch_size = batch_size
         self.tf32 = tf32
@@ -181,6 +190,7 @@ class InferenceService:
         self.agent: Any = None
         self.run_config: dict[str, Any] = {}
         self.temperature: float | None = None
+        self.worker_identity: dict | None = None
         self.graph_runner: CudaGraphRunner | None = None
         self._startup_load_seconds = 0.0
         self.timings: dict[str, float] = {}
@@ -200,10 +210,32 @@ class InferenceService:
         t0 = time.perf_counter()
         enable_offline()
         try:
+            identity = None
+            self.model_dir = self.model_dir.resolve()
+            self.run_dir = self.run_dir.resolve()
+            if self._loader is None:
+                initial_config = read_run_config(self.run_dir)
+                assets = identity_assets(
+                    self.model_dir, self.run_dir, self.repo_root, initial_config
+                )
+                stamps = asset_stamps(assets)
             loader = self._loader if self._loader is not None else load_run
             agent, run_config, temperature, load_seconds = loader(
                 self.model_dir, self.run_dir, self.device
             )
+            if self._loader is None:
+                identity = build_identity(
+                    self.model_dir,
+                    self.run_dir,
+                    assets,
+                    run_config,
+                    temperature,
+                    getattr(agent, "revision", None),
+                )
+                if run_config != initial_config or asset_stamps(assets) != stamps:
+                    raise RuntimeError(
+                        "封版资产在加载期间发生变化；请停止更新资产后重启 worker"
+                    )
             if self.tf32:
                 enable_tf32()
             warmer = self._warmer if self._warmer is not None else warmup_agent
@@ -236,6 +268,7 @@ class InferenceService:
             self.agent = agent
             self.run_config = run_config
             self.temperature = float(temperature)
+            self.worker_identity = identity
             self._startup_load_seconds = float(load_seconds)
             self.timings = {
                 "model_load_sec": round(float(load_seconds), 3),
@@ -251,7 +284,7 @@ class InferenceService:
                 else ""
             )
             print(
-                f"推理服务就绪: http://{SERVICE_HOST}:{SERVICE_PORT} "
+                f"推理服务就绪: http://{SERVICE_HOST}:{self.port} "
                 f"(加载 {self.timings['model_load_sec']}s, "
                 f"预热 {self.timings['warmup_sec']}s{accel_note})",
                 file=sys.stderr,
@@ -299,7 +332,8 @@ class InferenceService:
         run_path = self.runs_root / run_id
         run_path.mkdir(parents=True, exist_ok=False)
         t_total = time.perf_counter()
-        input_sha256 = hashlib.sha256(request.content.encode("utf-8")).hexdigest()
+        input_bytes = request.content.encode("utf-8")
+        input_sha256 = hashlib.sha256(input_bytes).hexdigest()
         input_path = run_path / request.filename
         stem = request.filename[:-4]
         output_csv = run_path / f"{stem}_output.csv"
@@ -309,7 +343,7 @@ class InferenceService:
         summary: dict[str, Any] | None = None
         try:
             # 输入副本：保存客户端原样内容，不覆盖任何原文件
-            input_path.write_text(request.content, encoding="utf-8")
+            input_path.write_bytes(input_bytes)
             t_valid = time.perf_counter()
             df = read_prediction_input(input_path)  # 与 predict 同一实现
             validation_sec = time.perf_counter() - t_valid
@@ -363,7 +397,7 @@ class InferenceService:
             "input": {
                 "filename": request.filename,
                 "sha256": input_sha256,
-                "bytes": len(request.content.encode("utf-8")),
+                "bytes": len(input_bytes),
             },
             "rows": rows,
             "paths": paths,
@@ -453,6 +487,8 @@ def create_app(
     runs_root: str | Path | None = None,
     loader: Loader | None = None,
     warmer: Warmer | None = None,
+    port: int = SERVICE_PORT,
+    launch_id: str | None = None,
 ) -> FastAPI:
     """构建常驻推理服务 app：模型加载/预热发生在 lifespan 启动阶段。
 
@@ -479,6 +515,7 @@ def create_app(
         runs_root=runs_root,
         loader=loader,
         warmer=warmer,
+        port=port,
     )
 
     @asynccontextmanager
@@ -521,8 +558,11 @@ def create_app(
         cfg = service.run_config
         payload: dict[str, Any] = {
             "service": "inference",
+            "pid": os.getpid(),
+            "launch_id": launch_id,
+            "worker_identity": service.worker_identity,
             "host": SERVICE_HOST,
-            "port": SERVICE_PORT,
+            "port": service.port,
             "ready": service.ready,
             "busy": service.busy,
             "device": str(getattr(service.agent, "device", None) or service.device),
@@ -573,6 +613,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--host", default=SERVICE_HOST)
     parser.add_argument("--port", type=int, default=SERVICE_PORT)
+    parser.add_argument("--launch-id", type=uuid.UUID, help=argparse.SUPPRESS)
     parser.add_argument("--device", default=None, help="cuda/cpu，默认自动")
     parser.add_argument(
         "--model", default=None, help="显式本地快照目录；默认由 --cache-dir 解析"
@@ -609,6 +650,8 @@ def main(argv: list[str] | None = None) -> int:
         warmup=not args.no_warmup,
         cuda_graph=args.cuda_graph,
         runs_root=args.runs_root,
+        port=args.port,
+        launch_id=str(args.launch_id) if args.launch_id is not None else None,
     )
     print(
         f"推理服务启动中: http://{args.host}:{args.port}（Ctrl+C 停止）",
