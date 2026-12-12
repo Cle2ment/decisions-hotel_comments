@@ -129,6 +129,7 @@
     failed: "failed",
     error: "failed",
     failure: "failed",
+    interrupted: "failed",
     cancelled: "cancelled",
     canceled: "cancelled",
     aborted: "cancelled"

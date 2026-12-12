@@ -119,7 +119,7 @@ export const STATUS_MAP: Record<string, string> = {
   queued: 'queued', pending: 'queued', accepted: 'queued', waiting: 'queued', created: 'queued',
   running: 'running', in_progress: 'running', started: 'running', processing: 'running',
   success: 'success', succeeded: 'success', completed: 'success', done: 'success', finished: 'success', ok: 'success',
-  failed: 'failed', error: 'failed', failure: 'failed',
+  failed: 'failed', error: 'failed', failure: 'failed', interrupted: 'failed',
   cancelled: 'cancelled', canceled: 'cancelled', aborted: 'cancelled',
 };
 

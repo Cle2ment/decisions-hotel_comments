@@ -1,5 +1,5 @@
 /**
- * 计时/摘要归一化自检（开发期检查，不进入 static/app.js 构建产物）。
+ * 状态/计时/摘要归一化自检（开发期检查，不进入 static/app.js 构建产物）。
  *
  * 验证 extractTiming / extractSummary 对真实 worker 结构
  * （summary.worker.timing 与 summary.worker.summary.meta_content）与
@@ -9,7 +9,7 @@
  * 运行：npm run check（esbuild 打包为 CJS 后由 node 执行；断言失败抛错、非零退出）。
  */
 
-import { extractTiming, extractSummary } from './run-panel';
+import { extractTiming, extractSummary, normalizeStatus } from './run-panel';
 import type { WorkerResponse, WorkerReport, WorkerTiming, WorkerMetaContent, WorkerSummaryBlock, WorkerPaths, WorkerServiceStartup } from './types';
 
 /* 按类型定义构造真实 worker 响应 fixture（server.py verbatim 存入 run_state.summary.worker）。 */
@@ -84,6 +84,12 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   }
 }
 
+/* 服务重启后回查遗留任务时，应走失败终态，而不是继续轮询。 */
+const interrupted = normalizeStatus({ status: 'interrupted' });
+eq('interrupted.state', interrupted.state, 'failed');
+eq('interrupted.terminal', interrupted.terminal, true);
+eq('running.terminal', normalizeStatus({ status: 'running' }).terminal, false);
+
 /* --- 真实结构（summary.worker.*） --- */
 const t1 = extractTiming(realShape);
 eq('real.wallSec', t1.wallSec, 15.5001);
@@ -134,4 +140,4 @@ eq('empty.summary.csvPath', s3.csvPath, null);
 if (failures > 0) {
   throw new Error('归一化自检失败：' + failures + ' 项断言未通过');
 }
-console.log('extractTiming / extractSummary 自检通过（真实 worker 结构 + 旧字段形状 + 空回退）。');
+console.log('状态、计时和摘要归一化自检通过（中断终态、真实 worker 结构、旧字段形状与空回退）。');

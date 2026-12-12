@@ -179,7 +179,7 @@ interface StatusInfo {
   terminal: boolean;
 }
 
-function normalizeStatus(detail: WorkerResponse): StatusInfo {
+export function normalizeStatus(detail: WorkerResponse): StatusInfo {
   const rawValue = pick(detail, 'status', 'state', 'phase', 'run_status');
   const raw = str(rawValue);
   const key = raw ? raw.trim().toLowerCase() : '';
