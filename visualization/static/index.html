@@ -27,10 +27,10 @@
           <li class="statuslist__item" data-endpoint="analysis"><span class="statuslist__name">分析图表</span><span class="statuslist__state">加载中</span></li>
           <li class="statuslist__item" data-endpoint="provenance"><span class="statuslist__name">数据血缘</span><span class="statuslist__state">加载中</span></li>
         </ul>
+        <p class="statusbox__time" id="loaded-at">尚未加载</p>
         <div class="statusbox__actions">
           <button type="button" class="btn btn--ghost btn--sm" id="reload-all">重新加载</button>
           <button type="button" class="btn btn--ghost btn--sm" id="print-page">打印 / PDF</button>
-          <span class="statusbox__time" id="loaded-at">尚未加载</span>
         </div>
       </aside>
     </div>
@@ -119,17 +119,19 @@
             <option value="index">原始顺序</option>
           </select>
         </div>
-        <div class="field field--narrow">
-          <label for="f-size">每页</label>
-          <select id="f-size" name="size">
-            <option value="20">20</option>
-            <option value="50">50</option>
-            <option value="100">100</option>
-          </select>
-        </div>
-        <div class="field field--actions">
-          <button type="button" class="btn btn--ghost btn--sm" id="f-reset">重置筛选</button>
-          <button type="button" class="btn btn--quiet btn--sm" id="f-errors">只看高置信错误</button>
+        <div class="toolbar__foot">
+          <div class="field field--narrow">
+            <label for="f-size">每页</label>
+            <select id="f-size" name="size">
+              <option value="20">20</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+            </select>
+          </div>
+          <div class="field field--actions">
+            <button type="button" class="btn btn--ghost btn--sm" id="f-reset">重置筛选</button>
+            <button type="button" class="btn btn--quiet btn--sm" id="f-errors">只看高置信错误</button>
+          </div>
         </div>
       </form>
 
@@ -313,7 +315,7 @@
             </label>
           </fieldset>
 
-          <h3 class="card__title"><span class="stepnum">3</span>启动</h3>
+          <h3 class="card__title card__title--split"><span class="stepnum">3</span>启动</h3>
           <button type="button" class="btn btn--primary" id="run-start" disabled aria-describedby="run-hint">开始演练运行</button>
           <p class="hint" id="run-hint">先选择输入文件，再启动运行。</p>
           <p class="locknote" id="run-lock-note" hidden>任务进行中：启动按钮、文件选择与运行方式已锁定，避免重复启动。</p>

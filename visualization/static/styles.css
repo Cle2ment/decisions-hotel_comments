@@ -265,17 +265,26 @@ a:hover { color: #143c63; }
   background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line);
 }
 
+.statusbox__time {
+  margin-top: var(--sp-3);
+  font-size: var(--text-micro);
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
 .statusbox__actions {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-3);
-  margin-top: var(--sp-4);
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
   padding-top: var(--sp-3);
   border-top: 1px solid var(--line);
 }
 
-.statusbox__time { font-size: var(--text-micro); color: var(--ink-3); }
+.statusbox__actions .btn {
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
 
 /* --------------------------------------------------------------- 章节导航 */
 
@@ -379,6 +388,7 @@ a:hover { color: #143c63; }
   background: var(--surface);
   color: var(--ink);
   cursor: pointer;
+  white-space: nowrap;
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 .btn:hover:not(:disabled) { background: var(--hover); border-color: var(--ink-3); }
@@ -578,7 +588,7 @@ a:hover { color: #143c63; }
 
 .toolbar {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
   gap: var(--sp-4) var(--sp-4);
   align-items: end;
   margin-bottom: clamp(14px, 1.4vw, 20px);
@@ -589,14 +599,24 @@ a:hover { color: #143c63; }
 
 .field { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
 .field--search { grid-column: span 2; }
-.field--narrow { max-width: 110px; }
+.field--narrow { flex: 0 0 auto; width: 110px; max-width: 110px; }
 .field--actions {
-  grid-column: 1 / -1;
   flex-direction: row;
   gap: var(--sp-2);
   align-items: center;
   justify-content: flex-end;
   flex-wrap: wrap;
+  margin-left: auto;
+}
+
+/* 每页与操作按钮共用末行：左小控件、右操作，中间留白由两端对齐吸收 */
+.toolbar__foot {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--sp-3) var(--sp-4);
 }
 
 .field label {
@@ -622,8 +642,11 @@ select {
 input[type="search"]:hover,
 select:hover { border-color: var(--ink-2); }
 
+/* 表格容器只负责内部横向滚动：自身不被内容撑宽，也不把父级网格/弹性轨道撑开 */
 .tablewrap {
   overflow-x: auto;
+  max-width: 100%;
+  min-width: 0;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -897,7 +920,7 @@ tr.row--wrong .conf__fill { background: var(--err); }
 
 .oodgrid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
   gap: clamp(14px, 1.4vw, 22px);
   align-items: start;
 }
@@ -957,9 +980,15 @@ tr.row--wrong .conf__fill { background: var(--err); }
   align-items: start;
 }
 
-.pk-step { grid-column: span 5; }
-.pk-step + .pk-step { grid-column: span 3; }
-.pk-status { grid-column: span 4; }
+/* 步骤 1 / 2 同排等高；状态区独占整行，结果块在宽卡片里横向排布 */
+.pk-step {
+  grid-column: span 6;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+}
+.pk-step + .pk-step { grid-column: span 6; }
+.pk-status { grid-column: span 12; }
 
 .stepnum {
   display: inline-flex;
@@ -981,12 +1010,17 @@ tr.row--wrong .conf__fill { background: var(--err); }
   border-radius: var(--radius);
   text-align: center;
   transition: border-color 0.15s ease, background 0.15s ease;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
 }
 .dropzone.is-dragover { border-color: var(--accent); background: var(--accent-soft); }
 .dropzone.is-disabled { opacity: 0.55; }
 
 .dropzone__lead { color: var(--ink-2); margin-bottom: var(--sp-3); }
-.dropzone .hint { margin-top: var(--sp-4); text-align: left; }
+.dropzone .btn { align-self: center; }
+.dropzone .hint { margin-top: var(--sp-4); text-align: left; max-width: 62ch; margin-inline: auto; }
 
 .filecard {
   margin-top: var(--sp-4);
@@ -1005,7 +1039,7 @@ tr.row--wrong .conf__fill { background: var(--err); }
 .filecard__issues li.is-fatal { color: var(--err); }
 .filecard__issues li.is-warn { color: var(--warn); }
 
-.modes { border: 0; margin: var(--sp-4) 0 var(--sp-5); padding: 0; display: grid; gap: var(--sp-2); }
+.modes { border: 0; margin: var(--sp-4) 0 0; padding: 0; display: grid; gap: var(--sp-2); }
 
 .mode {
   display: flex;
@@ -1035,7 +1069,27 @@ tr.row--wrong .conf__fill { background: var(--err); }
   font-size: var(--text-sm);
 }
 
-.runstatus { display: flex; flex-direction: column; gap: var(--sp-3); margin-top: var(--sp-4); }
+/* 「启动」与上方运行方式之间用一条分隔线拉开层次 */
+.card__title--split {
+  margin-top: var(--sp-5);
+  padding-top: var(--sp-4);
+  border-top: 1px solid var(--line);
+}
+
+#run-start { margin-top: var(--sp-3); align-self: flex-start; }
+#run-hint { margin-top: var(--sp-3); }
+
+.runstatus {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-3) var(--sp-4);
+  margin-top: var(--sp-4);
+}
+.runstatus > .pill { flex: 0 0 auto; align-self: center; }
+.runstatus .progress,
+.runstatus .errorlog { flex: 1 1 100%; }
+.runstatus .btn { flex: 0 0 auto; }
 
 .pill {
   display: inline-flex;
@@ -1047,14 +1101,18 @@ tr.row--wrong .conf__fill { background: var(--err); }
   font-weight: 600;
   border: 1px solid transparent;
   align-self: flex-start;
+  white-space: nowrap;
 }
 .pill--idle { background: var(--surface-2); color: var(--ink-2); border-color: var(--line); }
 .pill--run { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
 .pill--ok { background: var(--pos-soft); color: var(--pos); border-color: rgba(14, 122, 95, 0.28); }
 .pill--err { background: var(--err-soft); color: var(--err); border-color: rgba(179, 38, 30, 0.3); }
 
-.runstatus__msg { color: var(--ink-2); font-size: var(--text-sm); }
+.runstatus__msg { flex: 1 1 220px; min-width: 0; color: var(--ink-2); font-size: var(--text-sm); }
+/* run_id 这类标识不参与伸展，让说明文字紧跟其后 */
+.runstatus__msg.mono { flex: 0 1 auto; }
 .runstatus__elapsed {
+  flex: 0 0 auto;
   font-family: var(--font-num);
   font-size: var(--text-sm);
   color: var(--ink-3);
@@ -1082,7 +1140,13 @@ tr.row--wrong .conf__fill { background: var(--err); }
   100% { transform: translateX(300%); }
 }
 
-.runresult { margin-top: var(--sp-5); display: grid; gap: var(--sp-5); }
+.runresult {
+  margin-top: var(--sp-5);
+  display: grid;
+  gap: var(--sp-5);
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  align-items: start;
+}
 .runresult:empty { display: none; }
 
 .resultblock { display: grid; gap: var(--sp-3); }
@@ -1126,7 +1190,7 @@ tr.row--wrong .conf__fill { background: var(--err); }
 }
 
 .preview { overflow-x: auto; }
-.preview table { width: 100%; min-width: 460px; border-collapse: collapse; font-size: var(--text-micro); }
+.preview table { width: 100%; min-width: 360px; border-collapse: collapse; font-size: var(--text-micro); }
 .preview th, .preview td {
   padding: var(--sp-1) var(--sp-2);
   border-bottom: 1px solid var(--line);
@@ -1185,12 +1249,12 @@ tr.row--wrong .conf__fill { background: var(--err); }
   background: var(--surface-2);
   padding-block: clamp(24px, 3vw, 40px);
 }
-.footer__inner { display: grid; gap: var(--sp-4); }
-.footer__note { color: var(--ink-2); font-size: var(--text-sm); max-width: 90ch; }
+.footer__inner { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); }
+.footer__note { color: var(--ink-2); font-size: var(--text-sm); max-width: 90ch; overflow-wrap: anywhere; }
 .assumptions { font-size: var(--text-sm); color: var(--ink-2); }
 .assumptions > summary { cursor: pointer; color: var(--accent); }
 .assumptions ul { margin-top: var(--sp-3); display: grid; gap: var(--sp-2); }
-.assumptions li { padding-left: 1.1em; position: relative; }
+.assumptions li { padding-left: 1.1em; position: relative; overflow-wrap: anywhere; }
 .assumptions li::before {
   content: ""; position: absolute; left: 0.15em; top: 0.72em;
   width: 4px; height: 4px; border-radius: 50%; background: var(--line-strong);
@@ -1435,9 +1499,13 @@ tr.row--wrong .conf__fill { background: var(--err); }
   align-items: start;
   margin-top: var(--sp-4);
 }
-.runhistory__chart { margin: 0; display: flex; flex-direction: column; gap: var(--sp-3); }
+/* 单列布局下图表会随容器放大，限制宽度以保持字号与比例 */
+.runhistory__chart { margin: 0; display: flex; flex-direction: column; gap: var(--sp-3); max-width: 560px; }
+/* 承载横向滚动表格的网格子项必须允许收缩，否则表格最小宽度会撑开轨道 */
+.runhistory__grid > * { min-width: 0; }
 .runhistory__tablewrap { overflow-x: auto; }
 .runtable { min-width: 640px; }
+.runtable th, .runtable td { white-space: nowrap; }
 .runtable th.is-mono { font-family: var(--font-mono); }
 .runtable td.is-text { font-family: var(--font-sans); text-align: left; }
 
@@ -1445,7 +1513,6 @@ tr.row--wrong .conf__fill { background: var(--err); }
 
 @media (max-width: 1180px) {
   .chart-card { grid-column: span 6; }
-  .pk-step, .pk-step + .pk-step, .pk-status { grid-column: span 12; }
   .prov-card { grid-column: span 6; }
   .runhistory__grid { grid-template-columns: minmax(0, 1fr); }
 }
@@ -1455,6 +1522,11 @@ tr.row--wrong .conf__fill { background: var(--err); }
   .statusbox { max-width: 460px; }
   .metric--primary { grid-column: span 4; }
   .metric--wide { grid-column: span 6; }
+}
+
+/* 步骤卡片在窄屏改为上下堆叠，状态区始终独占整行 */
+@media (max-width: 900px) {
+  .pk-step, .pk-step + .pk-step { grid-column: span 12; }
 }
 
 @media (max-width: 760px) {
@@ -1471,6 +1543,7 @@ tr.row--wrong .conf__fill { background: var(--err); }
   .toolbar { grid-template-columns: minmax(0, 1fr); }
   .field--search { grid-column: span 1; }
   .dialog__foot { flex-wrap: wrap; }
+  .dialog__actions { flex-wrap: wrap; }
   .masthead h1 { font-size: var(--text-2xl); }
 }
 
@@ -1495,6 +1568,10 @@ tr.row--wrong .conf__fill { background: var(--err); }
 
   .sectionnav, .toolbar, .pager, .statusbox, .dropzone, .modes, .btn,
   .chart-tip, .busy-note, .locknote, .datatable:not([open]) { display: none !important; }
+
+  /* 输入与启动控件在纸面上没有信息量，只保留运行状态、结果与历史 */
+  .pk-step { display: none !important; }
+  .pkgrid { display: block; }
 
   body {
     background: #fff;

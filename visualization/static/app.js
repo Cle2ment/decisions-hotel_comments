@@ -4257,9 +4257,20 @@
     const p = (n) => String(n).padStart(2, "0");
     return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
   }
-  function shortLabel(it, index) {
-    const base = it.filename || (it.runId ? it.runId.slice(-8) : "") || "\u8FD0\u884C " + (index + 1);
-    return base.length > 12 ? base.slice(0, 11) + "\u2026" : base;
+  function middleTruncate(text, max) {
+    if (text.length <= max) return text;
+    const head = Math.ceil((max - 1) / 2);
+    const tail = max - 1 - head;
+    return text.slice(0, head) + "\u2026" + text.slice(text.length - tail);
+  }
+  function reuseText(it) {
+    if (it.modelReused === null) return "";
+    return it.modelReused ? " \xB7 \u590D\u7528" : " \xB7 \u91CD\u8F7D";
+  }
+  function legendText(it, index) {
+    const name = middleTruncate(it.filename || it.runId || "\u8FD0\u884C", 28);
+    const time = shortTime(it);
+    return "#" + (index + 1) + " \xB7 " + name + (time ? " \xB7 " + time : "") + reuseText(it);
   }
   function shortTime(it) {
     if (it.timeMs === null) return it.statusRaw || "";
@@ -4289,9 +4300,12 @@
     }
     capEl.hidden = false;
     const W = 460;
-    const H = 252;
     const yTop = 46;
     const yBot = 170;
+    const axisLabelY = yBot + 17;
+    const legendTop = yBot + 42;
+    const legendStep = 16;
+    const H = legendTop + runs.length * legendStep + 2;
     const panels = [
       {
         title: "\u603B\u5899\u949F\u8017\u65F6 (s)",
@@ -4315,7 +4329,7 @@
     svg.appendChild(s(
       "desc",
       { id: "rh-desc" },
-      runs.map((it, i) => shortLabel(it, i) + "\uFF1A\u603B\u5899\u949F " + (it.wallSec === null ? "\u2014" : it.wallSec.toFixed(2) + " s") + "\uFF0C\u5355\u6761 " + (it.avgMs === null ? "\u2014" : it.avgMs.toFixed(2) + " ms")).join("\uFF1B") + "\u3002"
+      runs.map((it, i) => legendText(it, i) + "\uFF1A\u603B\u5899\u949F " + (it.wallSec === null ? "\u2014" : it.wallSec.toFixed(2) + " s") + "\uFF0C\u5355\u6761 " + (it.avgMs === null ? "\u2014" : it.avgMs.toFixed(2) + " ms")).join("\uFF1B") + "\u3002"
     ));
     panels.forEach((panel) => {
       const values = runs.map(panel.value);
@@ -4341,7 +4355,7 @@
         group.appendChild(s(
           "title",
           null,
-          (it.filename || it.runId || "\u8FD0\u884C") + "\uFF1A" + panel.title + " " + (value === null ? "\u540E\u7AEF\u672A\u63D0\u4F9B" : panel.fmt(value) + " " + panel.unit)
+          "#" + (i + 1) + " " + (it.filename || it.runId || "\u8FD0\u884C") + "\uFF1A" + panel.title + " " + (value === null ? "\u540E\u7AEF\u672A\u63D0\u4F9B" : panel.fmt(value) + " " + panel.unit) + (it.modelReused === null ? "" : it.modelReused ? "\uFF08\u6A21\u578B\u590D\u7528\uFF09" : "\uFF08\u91CD\u65B0\u52A0\u8F7D\uFF09")
         ));
         if (value !== null) {
           const y = sy(value);
@@ -4361,19 +4375,18 @@
         } else {
           group.appendChild(s("text", { class: "svg-axis", x: cx, y: yBot - 6, "text-anchor": "middle" }, "\u2014"));
         }
-        group.appendChild(s("text", { class: "svg-axis", x: cx, y: yBot + 18, "text-anchor": "middle" }, shortLabel(it, i)));
-        group.appendChild(s(
-          "text",
-          { class: "svg-axis", x: cx, y: yBot + 34, "text-anchor": "middle" },
-          shortTime(it) + (it.modelReused === null ? "" : it.modelReused ? " \xB7 \u590D\u7528" : " \xB7 \u91CD\u8F7D")
-        ));
+        group.appendChild(s("text", { class: "svg-num", x: cx, y: axisLabelY, "text-anchor": "middle" }, "#" + (i + 1)));
         svg.appendChild(group);
       });
       svg.appendChild(s("line", { class: "svg-axis-line", x1: panel.x0, x2: panel.x1, y1: yBot, y2: yBot }));
     });
+    svg.appendChild(s("line", { class: "svg-grid", x1: 8, x2: W - 8, y1: legendTop - 13, y2: legendTop - 13 }));
+    runs.forEach((it, i) => {
+      svg.appendChild(s("text", { class: "svg-axis", x: 8, y: legendTop + i * legendStep }, legendText(it, i)));
+    });
     box.appendChild(svg);
     const derived = runs.some((it) => it.avgMsDerived);
-    capEl.textContent = "\u6700\u8FD1 " + runs.length + " \u6B21\u6210\u529F\u8FD0\u884C\uFF08\u6309\u5B8C\u6210\u65F6\u95F4\u5012\u5E8F\uFF09\u3002\u5DE6\uFF1A\u603B\u5899\u949F\u8017\u65F6\uFF1B\u53F3\uFF1A\u5355\u6761\u8017\u65F6\u3002" + (derived ? "\u5E26\u300C\u2248\u300D\u7684\u6570\u503C\u7531 \u63A8\u7406\u8017\u65F6 / \u884C\u6570 \u6298\u7B97\uFF0C\u540E\u7AEF\u672A\u76F4\u63A5\u63D0\u4F9B avg_inference_ms\u3002" : "") + "\u67F1\u4E0B\u4E3A\u6587\u4EF6\u540D\u3001\u65F6\u95F4\u4E0E\u6A21\u578B\u590D\u7528\u60C5\u51B5\u3002";
+    capEl.textContent = "\u6700\u8FD1 " + runs.length + " \u6B21\u6210\u529F\u8FD0\u884C\uFF08\u6309\u5B8C\u6210\u65F6\u95F4\u5012\u5E8F\uFF09\u3002\u5DE6\uFF1A\u603B\u5899\u949F\u8017\u65F6\uFF1B\u53F3\uFF1A\u5355\u6761\u8017\u65F6\u3002" + (derived ? "\u5E26\u300C\u2248\u300D\u7684\u6570\u503C\u7531 \u63A8\u7406\u8017\u65F6 / \u884C\u6570 \u6298\u7B97\uFF0C\u540E\u7AEF\u672A\u76F4\u63A5\u63D0\u4F9B avg_inference_ms\u3002" : "") + "\u67F1\u4E0B\u7F16\u53F7\u5BF9\u5E94\u56FE\u5185\u6E05\u5355\uFF08\u6587\u4EF6\u540D\u3001\u5B8C\u6210\u65F6\u95F4\u4E0E\u6A21\u578B\u590D\u7528\u60C5\u51B5\uFF09\uFF0C\u60AC\u505C\u67F1\u5B50\u53EF\u770B\u5B8C\u6574\u6570\u503C\u3002";
   }
   function statusPill(status, raw) {
     const cls = status === "success" ? "pill--ok" : status === "failed" || status === "cancelled" ? "pill--err" : status === "running" || status === "queued" ? "pill--run" : "pill--idle";

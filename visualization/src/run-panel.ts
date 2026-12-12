@@ -812,9 +812,24 @@ function fmtTimeText(iso: string | null): string {
     p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
-function shortLabel(it: RunHistoryItem, index: number): string {
-  const base = it.filename || (it.runId ? it.runId.slice(-8) : '') || ('运行 ' + (index + 1));
-  return base.length > 12 ? base.slice(0, 11) + '…' : base;
+/** 文件名过长时保留首尾，中间省略，避免图例行过宽。 */
+function middleTruncate(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = Math.ceil((max - 1) / 2);
+  const tail = max - 1 - head;
+  return text.slice(0, head) + '…' + text.slice(text.length - tail);
+}
+
+function reuseText(it: RunHistoryItem): string {
+  if (it.modelReused === null) return '';
+  return it.modelReused ? ' · 复用' : ' · 重载';
+}
+
+/** 图例行：柱下编号 → 文件名、完成时间与模型复用情况。 */
+function legendText(it: RunHistoryItem, index: number): string {
+  const name = middleTruncate(it.filename || it.runId || '运行', 28);
+  const time = shortTime(it);
+  return '#' + (index + 1) + ' · ' + name + (time ? ' · ' + time : '') + reuseText(it);
 }
 
 function shortTime(it: RunHistoryItem): string {
@@ -846,9 +861,12 @@ function renderHistoryChart(box: HTMLElement, capEl: HTMLElement, runs: RunHisto
   capEl.hidden = false;
 
   const W = 460;
-  const H = 252;
   const yTop = 46;
   const yBot = 170;
+  const axisLabelY = yBot + 17;
+  const legendTop = yBot + 42;
+  const legendStep = 16;
+  const H = legendTop + runs.length * legendStep + 2;
   const panels: Array<{
     title: string; x0: number; x1: number; unit: string;
     value: (it: RunHistoryItem) => number | null;
@@ -869,7 +887,7 @@ function renderHistoryChart(box: HTMLElement, capEl: HTMLElement, runs: RunHisto
   const svg = s('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-labelledby': 'rh-title rh-desc' });
   svg.appendChild(s('title', { id: 'rh-title' }, '最近成功运行的耗时对比'));
   svg.appendChild(s('desc', { id: 'rh-desc' },
-    runs.map((it, i) => shortLabel(it, i) + '：总墙钟 ' + (it.wallSec === null ? '—' : it.wallSec.toFixed(2) + ' s') +
+    runs.map((it, i) => legendText(it, i) + '：总墙钟 ' + (it.wallSec === null ? '—' : it.wallSec.toFixed(2) + ' s') +
       '，单条 ' + (it.avgMs === null ? '—' : it.avgMs.toFixed(2) + ' ms')).join('；') + '。'));
 
   panels.forEach((panel) => {
@@ -893,8 +911,9 @@ function renderHistoryChart(box: HTMLElement, capEl: HTMLElement, runs: RunHisto
       const value = values[i];
       const group = s('g');
       group.appendChild(s('title', null,
-        (it.filename || it.runId || '运行') + '：' + panel.title + ' ' +
-        (value === null ? '后端未提供' : panel.fmt(value) + ' ' + panel.unit)));
+        '#' + (i + 1) + ' ' + (it.filename || it.runId || '运行') + '：' + panel.title + ' ' +
+        (value === null ? '后端未提供' : panel.fmt(value) + ' ' + panel.unit) +
+        (it.modelReused === null ? '' : (it.modelReused ? '（模型复用）' : '（重新加载）'))));
       if (value !== null) {
         const y = sy(value);
         group.appendChild(s('rect', {
@@ -905,13 +924,18 @@ function renderHistoryChart(box: HTMLElement, capEl: HTMLElement, runs: RunHisto
       } else {
         group.appendChild(s('text', { class: 'svg-axis', x: cx, y: yBot - 6, 'text-anchor': 'middle' }, '—'));
       }
-      group.appendChild(s('text', { class: 'svg-axis', x: cx, y: yBot + 18, 'text-anchor': 'middle' }, shortLabel(it, i)));
-      group.appendChild(s('text', { class: 'svg-axis', x: cx, y: yBot + 34, 'text-anchor': 'middle' },
-        shortTime(it) + (it.modelReused === null ? '' : (it.modelReused ? ' · 复用' : ' · 重载'))));
+      /* 柱下只放编号，完整信息移到图例行，避免长文件名互相重叠 */
+      group.appendChild(s('text', { class: 'svg-num', x: cx, y: axisLabelY, 'text-anchor': 'middle' }, '#' + (i + 1)));
       svg.appendChild(group);
     });
 
     svg.appendChild(s('line', { class: 'svg-axis-line', x1: panel.x0, x2: panel.x1, y1: yBot, y2: yBot }));
+  });
+
+  /* 图例：编号 → 文件名、完成时间、模型复用情况；随 SVG 一起导出 PNG */
+  svg.appendChild(s('line', { class: 'svg-grid', x1: 8, x2: W - 8, y1: legendTop - 13, y2: legendTop - 13 }));
+  runs.forEach((it, i) => {
+    svg.appendChild(s('text', { class: 'svg-axis', x: 8, y: legendTop + i * legendStep }, legendText(it, i)));
   });
 
   box.appendChild(svg);
@@ -919,7 +943,7 @@ function renderHistoryChart(box: HTMLElement, capEl: HTMLElement, runs: RunHisto
   const derived = runs.some((it) => it.avgMsDerived);
   capEl.textContent = '最近 ' + runs.length + ' 次成功运行（按完成时间倒序）。左：总墙钟耗时；右：单条耗时。' +
     (derived ? '带「≈」的数值由 推理耗时 / 行数 折算，后端未直接提供 avg_inference_ms。' : '') +
-    '柱下为文件名、时间与模型复用情况。';
+    '柱下编号对应图内清单（文件名、完成时间与模型复用情况），悬停柱子可看完整数值。';
 }
 
 function statusPill(status: string, raw: string | null): HTMLElement {
